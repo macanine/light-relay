@@ -69,13 +69,6 @@ jobs:
           - runner: ubuntu-22.04-arm
             target: linux-aarch64
             triple: aarch64-unknown-linux-gnu
-          # Cross-compiling on Apple silicon is several times faster than the Intel runner.
-          - runner: macos-15
-            target: macos-x86_64
-            triple: x86_64-apple-darwin
-          - runner: macos-15
-            target: macos-aarch64
-            triple: aarch64-apple-darwin
           - runner: windows-2025
             target: windows-x86_64
             triple: x86_64-pc-windows-msvc
