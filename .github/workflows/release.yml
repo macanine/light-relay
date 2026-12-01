@@ -4,16 +4,28 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -21,10 +33,11 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate release version
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version=$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "light-relay") | .version')
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$RELEASE_TAG" = "v$version"
       - run: npm --prefix web ci
       - run: npm --prefix web run build:embedded
       - run: cargo test --features embedded-ui --locked
@@ -37,7 +50,7 @@ jobs:
           docker compose -f compose.yaml -f compose.ha.yaml config --quiet
 
   package:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -57,6 +70,8 @@ jobs:
       RELAY_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -83,7 +98,7 @@ jobs:
           compression-level: 0
 
   image:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: [check, package]
     runs-on: ubuntu-latest
     permissions:
@@ -91,6 +106,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
       - uses: actions/download-artifact@v4
         with:
           pattern: binary-linux-*
@@ -114,7 +131,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=ref,event=tag
+            type=raw,value=${{ env.RELEASE_TAG }}
             type=raw,value=latest
       - uses: docker/build-push-action@v6
         with:
@@ -126,7 +143,7 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: [check, package]
     runs-on: ubuntu-latest
     permissions:
@@ -145,14 +162,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --generate-notes
+            gh release create "$RELEASE_TAG" release-assets/* --verify-tag --generate-notes
           fi
 
   deploy:
-    if: github.ref_type == 'tag' && vars.LIGHT_RELAY_DEPLOY_DIR != ''
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && vars.LIGHT_RELAY_DEPLOY_DIR != ''
     needs: [release, image]
     runs-on: [self-hosted, light-relay]
     concurrency: light-relay-deploy
@@ -168,7 +185,7 @@ jobs:
         shell: bash
         env:
           DEPLOY_DIR: ${{ vars.LIGHT_RELAY_DEPLOY_DIR }}
-          RELAY_IMAGE: ghcr.io/macanine/light-relay:${{ github.ref_name }}
+          RELAY_IMAGE: ghcr.io/macanine/light-relay:${{ env.RELEASE_TAG }}
         run: |
           cd "$DEPLOY_DIR"
           docker compose -f compose.yaml pull gateway
