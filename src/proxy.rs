@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -13,35 +14,75 @@ use axum::{
 };
 use bytes::BytesMut;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::OwnedPermit;
 use uuid::Uuid;
 
 use crate::{
-    now,
+    limits, now,
     protocol::{self, Frame, Frames},
     provider,
     routing::{self, Outcome},
-    types::{AccessKey, Api, Channel, Provider, Settings, Snapshot},
+    types::{
+        request_cost, AccessKey, Api, Channel, ModelRoute, Provider, Settings, Snapshot,
+        UpstreamAccount,
+    },
     App, Write,
 };
 
 const MAX_JSON_RESPONSE: usize = 32 * 1024 * 1024;
 const MAX_ERROR_RESPONSE: usize = 128 * 1024;
 const RESPONSE_TTL: i64 = 30 * 86400;
+const STREAM_IDLE: Duration = Duration::from_secs(45);
+
+/// Who is calling the forwarding path; recorded in the request log as `origin`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// OpenAI-compatible clients authenticating with a gateway key.
+    OpenAi,
+    /// Anthropic Messages clients, translated to Chat Completions by `anthropic`.
+    Anthropic,
+    /// The admin console playground, already authenticated by the admin session.
+    Playground,
+}
+
+impl Origin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Playground => "playground",
+        }
+    }
+}
+
+/// Key id recorded for console playground requests, which use no gateway key.
+pub(crate) const PLAYGROUND_KEY_ID: &str = "playground";
 
 pub(crate) async fn chat(State(app): State<Arc<App>>, request: Request) -> Response {
-    forward(app, request, Api::Chat).await
+    forward(app, request, Api::Chat, Origin::OpenAi).await
 }
 
 pub(crate) async fn responses(State(app): State<Arc<App>>, request: Request) -> Response {
-    forward(app, request, Api::Responses).await
+    forward(app, request, Api::Responses, Origin::OpenAi).await
+}
+
+/// Whether the headers carry a valid, unexpired gateway key.
+pub(crate) fn authenticated(app: &App, headers: &HeaderMap) -> bool {
+    let snapshot = app.snapshot.load();
+    access_key(app, &snapshot, headers).is_some_and(|key| key.expires_at.is_none_or(|at| at > now()))
 }
 
 fn access_key<'a>(app: &App, snapshot: &'a Snapshot, headers: &HeaderMap) -> Option<&'a AccessKey> {
-    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, key) = auth.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") || key.len() != 46 || !key.starts_with("lr_") {
+    // OpenAI clients send `Authorization: Bearer`, Anthropic clients send `x-api-key`.
+    let key = match headers.get(header::AUTHORIZATION) {
+        Some(auth) => {
+            let (scheme, key) = auth.to_str().ok()?.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(key)?
+        }
+        None => headers.get("x-api-key")?.to_str().ok()?,
+    };
+    if key.len() != 46 || !key.starts_with("lr_") {
         return None;
     }
     let digest = app.crypto.digest(key);
@@ -58,7 +99,9 @@ fn model_allowed(credential: &AccessKey, model: &str) -> bool {
 
 pub(crate) async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let snapshot = app.snapshot.load();
-    let Some(key) = access_key(&app, &snapshot, &headers) else {
+    let Some(key) = access_key(&app, &snapshot, &headers)
+        .filter(|key| key.expires_at.is_none_or(|at| at > now()))
+    else {
         return unauthorized();
     };
     let mut names = std::collections::BTreeSet::new();
@@ -119,7 +162,6 @@ fn unauthorized() -> Response {
 
 struct Audit {
     app: Arc<App>,
-    slot: Option<OwnedPermit<Write>>,
     started: Instant,
     id: String,
     status: StatusCode,
@@ -145,9 +187,11 @@ impl Audit {
         error(status, code, message, param)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &mut self,
         channel: &Channel,
+        account: UpstreamAccount<'_>,
         upstream_model: &str,
         status: Option<StatusCode>,
         reason: &str,
@@ -157,7 +201,7 @@ impl Audit {
         let attempts = self.detail["attempts"]
             .as_array_mut()
             .expect("attempts initialized as an array");
-        attempts.push(json!({"channel_id":channel.id,"provider":channel.provider,"upstream_model":upstream_model,
+        attempts.push(json!({"channel_id":channel.id,"upstream_key_id":account.id,"provider":channel.provider,"upstream_model":upstream_model,
             "status":status.map(|status|status.as_u16()),"reason":reason,"possibly_billed":ambiguous,"elapsed_ms":ms(elapsed)}));
         let attempts = attempts.len();
         self.detail["retries"] = json!(attempts - 1);
@@ -167,12 +211,29 @@ impl Audit {
 
 impl Drop for Audit {
     fn drop(&mut self) {
+        // Price at request time so later price-table edits never rewrite historical spend.
+        if self.detail["usage"].is_object() {
+            let snapshot = self.app.snapshot.load();
+            let model = self.detail["model"].as_str().unwrap_or_default();
+            if let Some((cost, source)) =
+                request_cost(&snapshot.settings.model_prices, model, &self.detail["usage"])
+            {
+                self.detail["cost_usd"] = json!(cost);
+                self.detail["cost_source"] = json!(source);
+            }
+        }
         self.detail["status"] = json!(self.status.as_u16());
         self.detail["outcome"] = json!(self.outcome);
         self.detail["elapsed_ms"] = json!(ms(self.started.elapsed()));
         self.app.emit(&self.id, "finished", self.detail["channel_id"].as_str(), json!({"outcome":self.outcome,"status":self.status.as_u16(),"elapsed_ms":self.detail["elapsed_ms"],"error":self.detail["error"]}));
-        if let Some(slot) = self.slot.take() {
-            slot.send(Write::Log(std::mem::take(&mut self.detail)));
+        // Logging is best effort: a saturated writer must never turn into rejected traffic.
+        if self
+            .app
+            .audit
+            .try_send(Write::Log(std::mem::take(&mut self.detail)))
+            .is_err()
+        {
+            tracing::warn!(request_id = %self.id, "request log queue is full; dropping log");
         }
     }
 }
@@ -292,6 +353,7 @@ async fn bind_response(
     app: &App,
     key: &str,
     channel: &Channel,
+    account: UpstreamAccount<'_>,
     payload: &Value,
     store_response: bool,
 ) -> anyhow::Result<()> {
@@ -300,23 +362,45 @@ async fn bind_response(
     }
     if let Some(id) = payload["id"].as_str() {
         let digest = resource_digest(app, key, "response", id);
-        app.store
-            .put_affinity(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            app.store.put_affinity(
                 "resource",
                 &digest,
-                &json!({"channel_id":channel.id,"generation":channel.generation}),
+                &account.binding(),
                 now() + RESPONSE_TTL,
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("response binding timed out"))??;
     }
     Ok(())
 }
 
-async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
+pub(crate) async fn forward(app: Arc<App>, request: Request, api: Api, origin: Origin) -> Response {
     let started = Instant::now();
     let snapshot = app.snapshot.load_full();
-    let Some(credential) = access_key(&app, &snapshot, request.headers()) else {
-        return unauthorized();
+    // The playground acts with full scope; the admin session guarding it was checked by the caller.
+    let playground = AccessKey {
+        id: PLAYGROUND_KEY_ID.into(),
+        digest: String::new(),
+        name: "Playground".into(),
+        enabled: true,
+        models: Vec::new(),
+        channel_ids: Vec::new(),
+        created_at: 0,
+        expires_at: None,
+        monthly_budget_usd: None,
+        rpm_limit: None,
+        ip_allowlist: Vec::new(),
+    };
+    let credential = if origin == Origin::Playground {
+        &playground
+    } else {
+        let Some(credential) = access_key(&app, &snapshot, request.headers()) else {
+            return unauthorized();
+        };
+        credential
     };
     let key_id = credential.id.clone();
     let Ok(admission) = app.request_budget.clone().try_acquire_owned() else {
@@ -327,19 +411,10 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             None,
         );
     };
-    let Ok(slot) = app.audit.clone().try_reserve_owned() else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "audit_busy",
-            "Gateway audit queue is full",
-            None,
-        );
-    };
     let id = Uuid::new_v4().to_string();
     let mut audit = Audit {
         app: app.clone(),
         id: id.clone(),
-        slot: Some(slot),
         started,
         status: StatusCode::from_u16(499).expect("valid status"),
         outcome: "cancelled",
@@ -349,6 +424,13 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
     };
     app.emit(&id, "received", None, json!({"api":api}));
     let (parts, request_body) = request.into_parts();
+    audit.detail["origin"] = json!(origin.label());
+    let ip = limits::client_ip(&parts.headers, &parts.extensions, app.trust_proxy_headers);
+    if origin != Origin::Playground {
+        if let Err(rejection) = app.limits.admit(credential, ip) {
+            return reject_key(&mut audit, rejection);
+        }
+    }
     if parts
         .headers
         .get(header::CONTENT_ENCODING)
@@ -475,37 +557,45 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             None,
         );
     }
-    let mut hard = None;
-    for (kind, resource) in &refs {
-        let digest = resource_digest(&app, &key_id, kind, resource);
-        let binding = match tokio::time::timeout(
-            Duration::from_secs(2),
-            app.store.affinity("resource", &digest),
-        )
-        .await
-        {
-            Ok(Ok(Some(binding))) => binding,
-            Ok(Ok(None)) => {
-                return audit.stop(
-                    StatusCode::BAD_REQUEST,
-                    "resource_not_bound",
-                    "The upstream resource has no registered account binding",
-                    Some(kind),
-                )
-            }
-            _ => {
-                return audit.stop(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "binding_unavailable",
-                    "The resource binding store is temporarily unavailable",
-                    None,
-                )
-            }
+    let digests: Vec<String> = refs
+        .iter()
+        .map(|(kind, resource)| resource_digest(&app, &key_id, kind, resource))
+        .collect();
+    let mut bindings = match tokio::time::timeout(
+        Duration::from_secs(2),
+        app.store.affinity_many("resource", &digests),
+    )
+    .await
+    {
+        Ok(Ok(bindings)) => bindings,
+        _ => {
+            return audit.stop(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "binding_unavailable",
+                "The resource binding store is temporarily unavailable",
+                None,
+            )
+        }
+    };
+    let mut hard: Option<UpstreamAccount<'_>> = None;
+    for ((kind, _), digest) in refs.iter().zip(&digests) {
+        let Some(binding) = bindings.remove(digest) else {
+            return audit.stop(
+                StatusCode::BAD_REQUEST,
+                "resource_not_bound",
+                "The upstream resource has no registered account binding",
+                Some(kind),
+            );
         };
-        let Some(channel) = snapshot.channels.iter().find(|channel| {
-            binding["channel_id"].as_str() == Some(&channel.id)
-                && binding["generation"].as_str() == Some(&channel.generation)
-        }) else {
+        let account = (|| {
+            let channel_id = binding["channel_id"].as_str()?;
+            let account_id = binding["upstream_key_id"].as_str().unwrap_or(channel_id);
+            let channel = snapshot.channels.iter().find(|channel| channel.id == channel_id)?;
+            channel.account(account_id).filter(|account| {
+                binding["generation"].as_str() == Some(account.generation)
+            })
+        })();
+        let Some(account) = account else {
             return audit.stop(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "bound_channel_unavailable",
@@ -513,7 +603,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 Some(kind),
             );
         };
-        if !credential.allows_channel(&channel.id) {
+        if !credential.allows_channel(account.channel_id) {
             return audit.stop(
                 StatusCode::FORBIDDEN,
                 "bound_channel_forbidden",
@@ -521,7 +611,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 Some(kind),
             );
         }
-        if hard.is_some_and(|existing| existing != channel.id) {
+        if hard.is_some_and(|existing| existing.id != account.id) {
             return audit.stop(
                 StatusCode::BAD_REQUEST,
                 "resource_scope_conflict",
@@ -529,7 +619,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 Some(kind),
             );
         }
-        hard = Some(channel.id.as_str());
+        hard = Some(account);
     }
     let soft = session(&parts.headers, &body);
     let session_digest = soft.as_ref().map(|(source, value)| {
@@ -548,7 +638,8 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         None
     };
     let preferred_token = preferred.as_ref().map(|value| value.0.as_str());
-    app.emit(&id,"session_identified", hard, json!({"present":session_digest.is_some(),"bound":preferred.is_some(),"hard_bound":hard.is_some()}));
+    let bound_channel = hard.map(|account| account.channel_id);
+    app.emit(&id,"session_identified", bound_channel, json!({"present":session_digest.is_some(),"bound":preferred.is_some(),"hard_bound":hard.is_some()}));
     let prefix = if settings.prefix && hard.is_none() {
         let scope = json!([key_id, model]).to_string();
         app.runtime.prefix(&app.crypto, &scope, api, &body)
@@ -565,7 +656,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         let Some(channel) = snapshot.channels.iter().find(|channel| {
             channel.id == route.channel_id
                 && channel.enabled
-                && hard.is_none_or(|id| id == channel.id)
+                && bound_channel.is_none_or(|id| id == channel.id)
         }) else {
             continue;
         };
@@ -576,9 +667,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 eligible.push(route)
             }
             Err(field) => {
-                if unsupported.is_none() {
-                    unsupported = Some(field);
-                }
+                unsupported.get_or_insert(field);
             }
             _ => {}
         }
@@ -586,7 +675,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
     app.emit(
         &id,
         "candidates_filtered",
-        hard,
+        bound_channel,
         json!({"eligible":eligible.len(),"enabled":enabled}),
     );
     if eligible.is_empty() {
@@ -613,49 +702,54 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         1
     };
     let outer_deadline = routed + Duration::from_secs(600);
-    let mut excluded = HashSet::new();
-    let mut previous = None::<(String, &'static str)>;
-    let mut last_error = None;
+    let mut failover = Failover::default();
     for attempt in 0..max_attempts {
         if Instant::now() >= outer_deadline {
             break;
         }
-        let Some(selection) = app.runtime.select(
-            &snapshot,
-            &model,
-            api,
-            &eligible,
-            preferred_token,
-            hard,
-            &prefix,
-            &excluded,
-        ) else {
+        // A config reload can revoke the chosen account mid-request; skipping it must not use up
+        // an attempt, otherwise a single-attempt request would fail with `no_channel`.
+        let selection = loop {
+            let Some(selection) = app.runtime.select(
+                &snapshot,
+                &model,
+                api,
+                &eligible,
+                preferred_token,
+                hard.map(|account| account.id),
+                &prefix,
+                &failover.excluded,
+            ) else {
+                break None;
+            };
+            let account = selection.channel.account_at(selection.account_index);
+            if still_authorized(&app, (origin != Origin::Playground).then_some(key_id.as_str()), &model, selection.channel, account) {
+                break Some(selection);
+            }
+            failover.excluded.insert(account.id.to_owned());
+        };
+        let Some(selection) = selection else {
             break;
         };
         let channel = selection.channel;
+        let account = channel.account_at(selection.account_index);
         let upstream_model = routing::upstream_model(selection.route, &model).into_owned();
-        let mut affinity_settings = settings.clone();
-        let (session_secs, prefix_secs) =
-            cache_retention.affinity_seconds(channel.provider, &upstream_model);
-        if settings.session_ttl_secs == 0 {
-            affinity_settings.session_ttl_secs = session_secs;
-        }
-        if settings.prefix_ttl_secs == 0 {
-            affinity_settings.prefix_ttl_secs = prefix_secs;
-        }
+        let can_retry = hard.is_none() && attempt + 1 < max_attempts;
         let actual_prefix = selection.prefix_depth;
         let applied_affinity = selection.affinity;
         audit.detail["channel_id"] = json!(channel.id);
+        audit.detail["upstream_key_id"] = json!(account.id);
         audit.detail["provider"] = json!(channel.provider);
         audit.detail["upstream_model"] = json!(upstream_model);
         audit.detail["prefix_depth"] = json!(actual_prefix);
         audit.detail["affinity"] = json!(applied_affinity);
-        if let Some((from, reason)) = &previous {
+        if let Some((channel_index, account_index, reason)) = failover.previous {
+            let from = &snapshot.channels[channel_index];
             app.emit(
                 &id,
                 "failover",
                 Some(&channel.id),
-                json!({"from":from,"attempt":attempt+1,"reason":reason}),
+                json!({"from":from.id,"from_upstream_key_id":from.account_at(account_index).id,"upstream_key_id":account.id,"attempt":attempt+1,"reason":reason}),
             );
         }
         app.emit(
@@ -664,19 +758,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             Some(&channel.id),
             json!({"depth":actual_prefix,"affinity":applied_affinity}),
         );
-        app.emit(&id,"channel_selected",Some(&channel.id),json!({"model":model,"upstream_model":upstream_model,"attempt":attempt+1,"affinity":applied_affinity}));
-        let current = app.snapshot.load();
-        if !current.channels.iter().any(|entry| {
-            entry.id == channel.id && entry.generation == channel.generation && entry.enabled
-        }) || !current
-            .keys
-            .iter()
-            .any(|key| key.id == key_id && key.enabled && model_allowed(key, &model))
-        {
-            excluded.insert(channel.id.clone());
-            continue;
-        }
-        drop(current);
+        app.emit(&id,"channel_selected",Some(&channel.id),json!({"model":model,"upstream_model":upstream_model,"upstream_key_id":account.id,"attempt":attempt+1,"affinity":applied_affinity}));
         let start = Instant::now();
         let endpoint = match provider::endpoint(channel, api, &upstream_model, app.allow_http) {
             Ok(endpoint) => endpoint,
@@ -701,9 +783,10 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             }
         };
         let (outbound, length) = protocol::request_parts(&raw, &model, &upstream_model);
+        // No whole-request timeout: it would also cap the body and cut off healthy long streams.
+        // Headers are bounded by `deadline` below; bodies by `read_response` or the stream idle window.
         let mut request = client
             .post(endpoint)
-            .timeout(Duration::from_millis(channel.timeout_ms))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::CONTENT_LENGTH, length)
@@ -718,7 +801,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             .as_deref()
             .or_else(|| prefix.first().map(String::as_str))
             .unwrap_or(&id);
-        request = provider::authenticate(request, channel, Some(go_session));
+        request = provider::authenticate(request, channel.provider, account.key, Some(go_session));
         app.emit(
             &id,
             "upstream_sent",
@@ -730,6 +813,9 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             Ok(Ok(response)) => response,
             result => {
                 let connect = matches!(&result, Ok(Err(error)) if error.is_connect());
+                let timeout = result.is_err()
+                    || matches!(&result, Ok(Err(error)) if error.is_timeout());
+                let reason = if connect { "connect_failure" } else { "delivery_unknown" };
                 app.runtime.feedback(
                     &selection,
                     if connect {
@@ -742,70 +828,42 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                     start.elapsed(),
                     settings,
                 );
-                audit.attempt(
-                    channel,
-                    &upstream_model,
-                    None,
-                    if connect {
-                        "connect_failure"
-                    } else {
-                        "delivery_unknown"
-                    },
-                    !connect,
-                    start.elapsed(),
-                );
-                let timeout = matches!(&result, Err(_))
-                    || matches!(&result, Ok(Err(error)) if error.is_timeout());
-                if connect || (settings.failover_on_5xx && hard.is_none() && attempt + 1 < max_attempts) {
-                    if hard.is_some() {
-                        return audit.stop(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "bound_channel_unavailable",
-                            "The account that owns this resource could not be reached",
-                            None,
-                        );
-                    }
-                    previous = Some((
-                        channel.id.clone(),
-                        if connect {
-                            "connect_failure"
-                        } else {
-                            "delivery_unknown"
-                        },
-                    ));
-                    excluded.insert(channel.id.clone());
-                    last_error = Some(error(
-                        if timeout {
-                            StatusCode::GATEWAY_TIMEOUT
-                        } else {
-                            StatusCode::BAD_GATEWAY
-                        },
-                        if connect {
-                            "upstream_connect_failed"
-                        } else {
-                            "upstream_delivery_unknown"
-                        },
-                        if connect {
-                            "Could not connect to the upstream"
-                        } else {
-                            "Upstream delivery could not be confirmed"
-                        },
+                audit.attempt(channel, account, &upstream_model, None, reason, !connect, start.elapsed());
+                if hard.is_some() && connect {
+                    return audit.stop(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "bound_channel_unavailable",
+                        "The account that owns this resource could not be reached",
                         None,
-                    ));
+                    );
+                }
+                let status = if timeout {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                // A refused connection was never delivered, so it is always safe to retry; an
+                // unconfirmed delivery may already be billed and retries only when 5xx failover is on.
+                if connect || (settings.failover_on_5xx && can_retry) {
+                    let response = if connect {
+                        error(status, "upstream_connect_failed", "Could not connect to the upstream", None)
+                    } else {
+                        error(status, "upstream_delivery_unknown", "Upstream delivery could not be confirmed", None)
+                    };
+                    failover.retry(&selection, reason, response);
                     continue;
                 }
                 return audit.stop(
-                    if timeout {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    },
+                    status,
                     "upstream_delivery_unknown",
                     "Upstream delivery could not be confirmed",
                     None,
                 );
             }
         };
+        // Weighting compares channels by responsiveness, so record time to headers rather than
+        // total generation time, which mostly measures how long the answer was.
+        let headers_latency = start.elapsed();
         let status = response.status();
         let headers = response.headers().clone();
         let mime = headers
@@ -837,6 +895,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             let outcome =
                 provider::outcome(channel, status, &headers, bytes.as_ref().map(Bytes::as_ref));
             let rejected = matches!(outcome, Outcome::Throttle(_) | Outcome::Credential);
+            let credential_rejected = matches!(outcome, Outcome::Credential);
             let retryable_failure =
                 settings.failover_on_5xx && matches!(outcome, Outcome::Failure);
             let reason = match &outcome {
@@ -852,13 +911,24 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 .feedback(&selection, outcome, start.elapsed(), settings);
             audit.attempt(
                 channel,
+                account,
                 &upstream_model,
                 Some(status),
                 reason,
                 !rejected && (status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT),
                 start.elapsed(),
             );
-            let downstream = if let Some(bytes) = bytes {
+            // An upstream 401/402/403 means the gateway's upstream account is broken; passing it
+            // through would make clients believe their gateway key is invalid and could leak
+            // fragments of the upstream key that providers echo in error bodies.
+            let downstream = if credential_rejected {
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_credential_rejected",
+                    "The upstream account rejected the gateway's credentials",
+                    None,
+                )
+            } else if let Some(bytes) = bytes {
                 response_body(status, &headers, Body::from(bytes), false, &id)
             } else {
                 error(
@@ -869,12 +939,10 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 )
             };
             if (rejected || retryable_failure) && hard.is_none() {
-                previous = Some((channel.id.clone(), reason));
-                excluded.insert(channel.id.clone());
-                last_error = Some(downstream);
+                failover.retry(&selection, reason, downstream);
                 continue;
             }
-            audit.set(status, "failed", Some("upstream_rejected"));
+            audit.set(downstream.status(), "failed", Some(reason));
             return downstream;
         }
         if stream
@@ -887,21 +955,24 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 .feedback(&selection, Outcome::Failure, start.elapsed(), settings);
             audit.attempt(
                 channel,
+                account,
                 &upstream_model,
                 Some(status),
                 "unexpected_content_type",
                 true,
                 start.elapsed(),
             );
-            if settings.failover_on_5xx && hard.is_none() && attempt + 1 < max_attempts {
-                previous = Some((channel.id.clone(), "unexpected_content_type"));
-                excluded.insert(channel.id.clone());
-                last_error = Some(error(
-                    StatusCode::BAD_GATEWAY,
+            if settings.failover_on_5xx && can_retry {
+                failover.retry(
+                    &selection,
                     "unexpected_content_type",
-                    "Upstream did not return an SSE stream",
-                    None,
-                ));
+                    error(
+                        StatusCode::BAD_GATEWAY,
+                        "unexpected_content_type",
+                        "Upstream did not return an SSE stream",
+                        None,
+                    ),
+                );
                 continue;
             }
             return audit.stop(
@@ -913,16 +984,17 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         }
         audit.attempt(
             channel,
+            account,
             &upstream_model,
             Some(status),
             "accepted",
             false,
             start.elapsed(),
         );
+        let affinity_settings = cache_retention.affinity_settings(settings, channel.provider, &upstream_model);
         if stream {
-            // The body owns everything required by its lifetime, including the snapshot-backed permit.
-            let channel = channel.clone();
-            let route = selection.route.clone();
+            let channel_index = selection.channel_index;
+            let account_index = selection.account_index;
             let preserve = selection.preserve_affinity;
             let permit = selection.permit;
             let flow = StreamFlow {
@@ -930,8 +1002,10 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 audit,
                 api,
                 key_id,
-                channel,
-                route,
+                snapshot,
+                channel_index,
+                account_index,
+                upstream_model,
                 model,
                 settings: affinity_settings,
                 prefix,
@@ -939,7 +1013,6 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 preferred,
                 store_response,
                 preserve_affinity: preserve,
-                deadline,
                 routed,
                 upstream_started: start,
             };
@@ -977,17 +1050,15 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 );
             }
         };
-        if api == Api::Responses
-            && bind_response(&app, &key_id, channel, &payload, store_response)
-                .await
-                .is_err()
-        {
-            return audit.stop(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "binding_unavailable",
-                "Could not persist the response account binding",
-                None,
-            );
+        if api == Api::Responses {
+            // The upstream already produced (and billed) this response; returning an error would
+            // invite a duplicate retry. Losing the binding only affects later follow-ups.
+            if let Err(error) =
+                bind_response(&app, &key_id, channel, account, &payload, store_response).await
+            {
+                tracing::warn!(request_id = %id, %error, "response binding could not be persisted");
+                audit.detail["binding_error"] = json!(true);
+            }
         }
         let outcome = payload_outcome(api, &payload);
         audit.detail["usage"] = json!(provider::usage(channel.provider, api, &payload));
@@ -1004,14 +1075,18 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             } else {
                 Outcome::Success
             },
-            start.elapsed(),
+            if outcome == "failed" {
+                start.elapsed()
+            } else {
+                headers_latency
+            },
             settings,
         );
         if outcome != "failed" {
             remember(
                 &app,
                 &audit.id,
-                channel,
+                account,
                 &affinity_settings,
                 &prefix,
                 session_digest.as_deref(),
@@ -1027,7 +1102,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         };
         return response_body(status, &headers, Body::from(bytes), false, &id);
     }
-    if let Some(response) = last_error {
+    if let Some(response) = failover.last_error {
         audit.set(response.status(), "failed", Some("attempts_exhausted"));
         return response;
     }
@@ -1037,6 +1112,82 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         "Upstream channels are unavailable, cooling down, or at capacity",
         None,
     )
+}
+
+/// Bookkeeping shared by every retryable failure in the attempt loop.
+#[derive(Default)]
+struct Failover {
+    excluded: HashSet<String>,
+    previous: Option<(usize, usize, &'static str)>,
+    last_error: Option<Response>,
+}
+
+impl Failover {
+    fn retry(&mut self, selection: &routing::Selection<'_>, reason: &'static str, response: Response) {
+        let account = selection.channel.account_at(selection.account_index);
+        self.previous = Some((selection.channel_index, selection.account_index, reason));
+        self.excluded.insert(account.id.to_owned());
+        self.last_error = Some(response);
+    }
+}
+
+fn reject_key(audit: &mut Audit, rejection: limits::Rejection) -> Response {
+    match rejection {
+        limits::Rejection::Expired => audit.stop(
+            StatusCode::UNAUTHORIZED,
+            "key_expired",
+            "This gateway API key has expired",
+            None,
+        ),
+        limits::Rejection::IpDenied => audit.stop(
+            StatusCode::FORBIDDEN,
+            "ip_not_allowed",
+            "This gateway API key is not allowed from this IP address",
+            None,
+        ),
+        limits::Rejection::BudgetExceeded => audit.stop(
+            StatusCode::TOO_MANY_REQUESTS,
+            "insufficient_quota",
+            "This gateway API key has reached its monthly budget",
+            None,
+        ),
+        limits::Rejection::RateLimited { retry_after } => {
+            let mut response = audit.stop(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_exceeded",
+                "This gateway API key exceeded its requests-per-minute limit",
+                None,
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+            response
+        }
+    }
+}
+
+/// Re-checks the chosen account (and the key, unless `key_id` is `None` for the playground)
+/// against the latest configuration snapshot.
+fn still_authorized(
+    app: &App,
+    key_id: Option<&str>,
+    model: &str,
+    channel: &Channel,
+    account: UpstreamAccount<'_>,
+) -> bool {
+    let current = app.snapshot.load();
+    current.channels.iter().any(|entry| {
+        entry.id == channel.id
+            && entry.enabled
+            && entry
+                .account(account.id)
+                .is_some_and(|current| current.generation == account.generation)
+    }) && key_id.is_none_or(|key_id| current.keys.iter().any(|key| {
+        key.id == key_id
+            && key.enabled
+            && key.allows_channel(&channel.id)
+            && model_allowed(key, model)
+    }))
 }
 
 async fn read_response(
@@ -1121,8 +1272,10 @@ struct StreamFlow {
     audit: Audit,
     api: Api,
     key_id: String,
-    channel: Channel,
-    route: crate::types::ModelRoute,
+    snapshot: Arc<Snapshot>,
+    channel_index: usize,
+    account_index: usize,
+    upstream_model: String,
     model: String,
     settings: Settings,
     prefix: Vec<String>,
@@ -1130,7 +1283,6 @@ struct StreamFlow {
     preferred: Option<(String, i64)>,
     store_response: bool,
     preserve_affinity: bool,
-    deadline: Instant,
     routed: Instant,
     upstream_started: Instant,
 }
@@ -1153,12 +1305,16 @@ fn relay_stream(
         let mut first_text = false;
         let mut first_body = false;
         let mut first_event = false;
-        let upstream_model = routing::upstream_model(&flow.route,&flow.model).into_owned();
+        let channel = &flow.snapshot.channels[flow.channel_index];
+        let account = channel.account_at(flow.account_index);
         let mut failure = None;
+        // Until the first byte the channel timeout applies (models may think silently); afterwards
+        // only an idle gap fails the stream, so long generations are never cut off mid-flight.
+        let first_wait = Duration::from_millis(channel.timeout_ms).max(STREAM_IDLE);
         loop {
-            let read_window = terminal_at.map_or(Instant::now() + Duration::from_secs(45), |time|time + Duration::from_millis(150));
-            let timeout = flow.deadline.min(read_window);
-            let part = match tokio::time::timeout_at(timeout.into(),bytes.next()).await {
+            let idle = if first_body { STREAM_IDLE } else { first_wait };
+            let read_window = terminal_at.map_or(Instant::now() + idle, |time|time + Duration::from_millis(150));
+            let part = match tokio::time::timeout_at(read_window.into(),bytes.next()).await {
                 Ok(Some(Ok(part))) => part,
                 Ok(None) => break,
                 _ => {failure = Some("upstream_stream_interrupted"); break;}
@@ -1172,11 +1328,11 @@ fn relay_stream(
                     if flow.api == Api::Responses {
                         let response = &payload["response"];
                         if !seen_id && response["id"].is_string() {
-                            if bind_response(&flow.app,&flow.key_id,&flow.channel,response,flow.store_response).await.is_err() {
-                                failure = Some("binding_unavailable");
-                                break;
-                            }
                             seen_id = true;
+                            if let Err(error) = bind_response(&flow.app,&flow.key_id,channel,account,response,flow.store_response).await {
+                                tracing::warn!(request_id = %flow.audit.id, %error, "response binding could not be persisted");
+                                flow.audit.detail["binding_error"] = json!(true);
+                            }
                         }
                         match payload["type"].as_str() {
                             Some("response.completed") => terminal = Some("success"),
@@ -1186,7 +1342,7 @@ fn relay_stream(
                             _ => {},
                         }
                     } else if payload["error"].is_object() || payload_outcome(flow.api,payload) == "failed" { error_seen = true; }
-                    if let Some(usage) = provider::usage(flow.channel.provider,flow.api,payload) {
+                    if let Some(usage) = provider::usage(channel.provider,flow.api,payload) {
                         flow.audit.detail["usage"] = usage;
                     }
                     if first_model.is_none() && protocol::effective_data(flow.api,payload) {
@@ -1210,12 +1366,12 @@ fn relay_stream(
                     } else {
                         (Outcome::Success, first_model.unwrap_or_else(|| flow.upstream_started.elapsed()))
                     };
-                    flow.app.runtime.feedback_permit(&flow.channel, &permit, feedback, latency, &flow.settings);
+                    flow.app.runtime.feedback_permit(channel, account, &permit, feedback, latency, &flow.settings);
                     if outcome != "failed" {
-                        remember(&flow.app,&flow.audit.id,&flow.channel,&flow.settings,&flow.prefix,flow.session_digest.as_deref(),flow.preferred.as_ref(),flow.preserve_affinity).await;
+                        remember(&flow.app,&flow.audit.id,account,&flow.settings,&flow.prefix,flow.session_digest.as_deref(),flow.preferred.as_ref(),flow.preserve_affinity).await;
                     }
                 }
-                yield if upstream_model != flow.model {frame.rewrite(raw,flow.api,&flow.model)} else {raw};
+                yield if flow.upstream_model != flow.model {frame.rewrite(raw,flow.api,&flow.model)} else {raw};
             }
             if failure.is_some() { break; }
         }
@@ -1224,16 +1380,17 @@ fn relay_stream(
         if terminal.is_none() {
             let reason = failure.unwrap_or(if error_seen {"upstream_stream_error"} else {"upstream_stream_truncated"});
             flow.audit.set(status,"failed",Some(reason));
-            flow.app.runtime.feedback_permit(&flow.channel,&permit,Outcome::Failure,flow.upstream_started.elapsed(),&flow.settings);
+            flow.app.runtime.feedback_permit(channel,account,&permit,Outcome::Failure,flow.upstream_started.elapsed(),&flow.settings);
             Err(std::io::Error::other(reason))?;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remember(
     app: &App,
     request: &str,
-    channel: &Channel,
+    account: UpstreamAccount<'_>,
     settings: &Settings,
     prefix: &[String],
     session: Option<&str>,
@@ -1247,29 +1404,24 @@ async fn remember(
             let same_generation = preferred
                 .and_then(|(token, _)| token.split_once('\0'))
                 .is_some_and(|(id, generation)| {
-                    id == channel.id && generation == channel.generation
+                    id == account.id && generation == account.generation
                 });
             if !same_generation || app.runtime.session_needs_refresh(session, settings) {
                 match tokio::time::timeout(
                     Duration::from_secs(1),
                     app.runtime
-                        .bind(&app.store, session, expected, channel, settings),
+                        .bind(&app.store, session, expected, account, settings),
                 )
                 .await
                 {
-                    Ok(Ok(true)) if previous.is_some_and(|id| id != channel.id) => {
-                        let from_depth = previous
-                            .and_then(|id| {
-                                app.snapshot
-                                    .load()
-                                    .channels
-                                    .iter()
-                                    .find(|candidate| candidate.id == id)
-                                    .map(|candidate| app.runtime.prefix_depth(prefix, candidate))
-                            })
-                            .unwrap_or(0);
-                        let to_depth = app.runtime.prefix_depth(prefix, channel);
-                        app.emit(request,"migration",Some(&channel.id),json!({"from":previous,"session_id":session,"prefix_opportunity_loss":from_depth.saturating_sub(to_depth),"unit":"boundaries"}));
+                    Ok(Ok(true)) if previous.is_some_and(|id| id != account.id) => {
+                        let snapshot = app.snapshot.load();
+                        let from = previous.and_then(|id| {
+                            snapshot.channels.iter().find_map(|candidate| candidate.account(id))
+                        });
+                        let from_depth = from.map_or(0, |old| app.runtime.prefix_depth(prefix, old));
+                        let to_depth = app.runtime.prefix_depth(prefix, account);
+                        app.emit(request,"migration",Some(account.channel_id),json!({"from":from.map(|old|old.channel_id),"from_upstream_key_id":previous,"upstream_key_id":account.id,"session_id":session,"prefix_opportunity_loss":from_depth.saturating_sub(to_depth),"unit":"boundaries"}));
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(%error,"session binding could not be persisted")
@@ -1280,11 +1432,180 @@ async fn remember(
         }
     }
     if settings.prefix && !prefix.is_empty() {
-        let records = app.runtime.remember_prefix(prefix, channel, settings);
+        let records = app.runtime.remember_prefix(prefix, account, settings);
         if !records.is_empty() && app.audit.try_send(Write::Prefixes(records)).is_err() {
             tracing::warn!("prefix persistence queue is full");
         }
     }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProbeSource {
+    Automatic,
+    Manual,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ModelProbeSample<'a> {
+    channel_id: &'a str,
+    upstream_key_id: &'a str,
+    pub model: &'a str,
+    pub api: Api,
+    at: i64,
+    source: ProbeSource,
+    ok: bool,
+    elapsed_ms: u64,
+    status: Option<u16>,
+    error: Option<&'a str>,
+}
+
+impl<'a> ModelProbeSample<'a> {
+    pub(crate) fn from_event(at: i64, channel_id: &'a str, detail: &'a Value) -> Option<Self> {
+        let probe = &detail["probe"];
+        Some(Self {
+            channel_id,
+            upstream_key_id: detail["upstream_key_id"].as_str()?,
+            model: detail["model"].as_str()?,
+            api: Api::deserialize(&detail["api"]).ok()?,
+            at,
+            source: ProbeSource::deserialize(&detail["source"]).ok()?,
+            ok: probe["ok"].as_bool()?,
+            elapsed_ms: probe["elapsed_ms"].as_u64()?,
+            status: probe["status"].as_u64().and_then(|code| u16::try_from(code).ok()),
+            error: probe["error"].as_str(),
+        })
+    }
+}
+
+fn probe_pattern(model: &str) -> Option<&str> {
+    model.strip_suffix('*').filter(|prefix| !prefix.contains('*'))
+}
+
+fn concrete_probe_model(model: &str) -> bool {
+    !model.is_empty()
+        && !model.contains(['*', '\\'])
+        && !model.starts_with("//")
+        && !model.contains("://")
+        && !model.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        && !model.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
+}
+
+pub(crate) fn resolve_probe_model<'a>(
+    route: &'a ModelRoute,
+    public_model: Option<&str>,
+) -> Option<Cow<'a, str>> {
+    if let Some(model) = public_model {
+        if !concrete_probe_model(model) {
+            return None;
+        }
+        if let Some(prefix) = probe_pattern(&route.model) {
+            if !model.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty()) {
+                return None;
+            }
+        } else if model != route.model {
+            return None;
+        }
+    } else if route.upstream_model.contains('*')
+        || (probe_pattern(&route.model).is_none() && !concrete_probe_model(&route.model))
+    {
+        return None;
+    }
+
+    let model = routing::upstream_model(route, public_model.unwrap_or(&route.model));
+    concrete_probe_model(&model).then_some(model)
+}
+
+pub(crate) fn probe_target_matches(route: &ModelRoute, model: &str) -> bool {
+    if let Some(prefix) = probe_pattern(&route.upstream_model) {
+        probe_pattern(&route.model).is_some()
+            && model.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty())
+    } else {
+        route.upstream_model == model && resolve_probe_model(route, None).is_some()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn model_probe_resolves_only_concrete_public_models_for_the_selected_route() {
+    let mut route = ModelRoute {
+        model: "public".into(),
+        upstream_model: "provider/model:tag".into(),
+        ..ModelRoute::default()
+    };
+    assert_eq!(
+        resolve_probe_model(&route, None).as_deref(),
+        Some("provider/model:tag")
+    );
+    assert_eq!(
+        resolve_probe_model(&route, Some("public")).as_deref(),
+        Some("provider/model:tag")
+    );
+    assert!(resolve_probe_model(&route, Some("provider/model:tag")).is_none());
+
+    route.model = "public/*".into();
+    assert_eq!(
+        resolve_probe_model(&route, None).as_deref(),
+        Some("provider/model:tag")
+    );
+    assert!(resolve_probe_model(&route, Some("other/model")).is_none());
+    route.upstream_model = "provider/*".into();
+    assert_eq!(
+        resolve_probe_model(&route, Some("public/model:tag")).as_deref(),
+        Some("provider/model:tag")
+    );
+    assert!(probe_target_matches(&route, "provider/model:tag"));
+    assert!(!probe_target_matches(&route, "provider/"));
+    assert!(resolve_probe_model(&route, None).is_none());
+    for invalid in ["public/", "public/*", "public/  ", "public/https://example.com"] {
+        assert!(
+            resolve_probe_model(&route, Some(invalid)).is_none(),
+            "{invalid}"
+        );
+    }
+
+    route.model = "*".into();
+    for invalid in ["", "https://example.com", "HTTP:foo", "//example.com"] {
+        assert!(
+            resolve_probe_model(&route, Some(invalid)).is_none(),
+            "{invalid}"
+        );
+    }
+}
+
+pub(crate) async fn model_probe_detail(
+    app: &App,
+    channel: &Channel,
+    account: UpstreamAccount<'_>,
+    model: &str,
+    api: Api,
+    source: ProbeSource,
+) -> Value {
+    let mut probe =
+        provider::health_probe(&app.clients, channel, account.key, model, api, app.allow_http).await;
+    if probe["ok"] == false && probe["error"].is_null() {
+        probe["error"] = json!(match probe["terminal"].as_str() {
+            Some("incomplete") => "upstream inference did not complete",
+            _ => "upstream inference failed",
+        });
+    }
+    if let Some(usage) = probe.get_mut("usage").and_then(Value::as_object_mut) {
+        // Keep normalized usage without arbitrary fields from the upstream response.
+        usage.retain(|field, value| {
+            field != "raw"
+                && (value.is_null() || value.is_number() || value.is_boolean() || field == "source")
+        });
+    }
+    json!({
+        "model": model,
+        "api": api,
+        "upstream_key_id": account.id,
+        "credential_generation": account.generation,
+        "source": source,
+        "probe": probe,
+    })
 }
 
 pub(crate) async fn health_checks(app: Weak<App>) {
@@ -1306,19 +1627,7 @@ pub(crate) async fn health_checks(app: Weak<App>) {
             if channel.provider == Provider::OpencodeGo {
                 match provider::discover(&app.clients, channel, app.allow_http).await {
                     Ok(mut catalog) => {
-                        for entry in &mut catalog {
-                            if let Some(saved) = channel
-                                .catalog
-                                .iter()
-                                .find(|saved| saved["id"] == entry["id"])
-                            {
-                                for field in ["verified_conversions", "verified_features"] {
-                                    if let Some(value) = saved.get(field) {
-                                        entry[field] = value.clone();
-                                    }
-                                }
-                            }
-                        }
+                        provider::keep_verified_flags(&mut catalog, &channel.catalog);
                         if let Err(error) = app.store.refresh_catalog(channel, &catalog).await {
                             tracing::warn!(%error,"catalog refresh write failed");
                         }
@@ -1329,50 +1638,51 @@ pub(crate) async fn health_checks(app: Weak<App>) {
                 }
             }
             for route in snapshot.routes.iter().filter(|route| {
-                route.enabled
-                    && route.channel_id == channel.id
-                    && !route.upstream_model.ends_with('*')
+                route.enabled && route.channel_id == channel.id
             }) {
+                let Some(model) = resolve_probe_model(route, None) else {
+                    continue;
+                };
                 for &api in &route.apis {
-                    if !checked.insert((&channel.id, &route.upstream_model, api)) {
+                    if !checked.insert((&channel.id, model.clone(), api)) {
                         continue;
                     }
-                    let sample = provider::health_probe(
-                        &app.clients,
-                        channel,
-                        &route.upstream_model,
-                        api,
-                        app.allow_http,
-                    )
-                    .await;
-                    app.emit(
-                        &Uuid::new_v4().to_string(),
-                        "health",
-                        Some(&channel.id),
-                        json!({"model":route.upstream_model,"api":api,"probe":sample}),
-                    );
-                    let Some(code) = sample["status"]
-                        .as_u64()
-                        .and_then(|code| StatusCode::from_u16(code as u16).ok())
-                    else {
-                        continue;
-                    };
-                    let outcome = if code.is_success() && sample["ok"] != true {
-                        Outcome::Failure
-                    } else {
-                        provider::outcome(channel, code, &HeaderMap::new(), None)
-                    };
-                    let elapsed = Duration::from_secs_f64(
-                        sample["elapsed_ms"].as_f64().unwrap_or(0.0) / 1000.0,
-                    );
-                    app.runtime.health_feedback(
-                        channel,
-                        &route.upstream_model,
-                        api,
-                        outcome,
-                        elapsed,
-                        &snapshot.settings,
-                    );
+                    for account in channel.accounts() {
+                        let detail = model_probe_detail(
+                            &app,
+                            channel,
+                            account,
+                            &model,
+                            api,
+                            ProbeSource::Automatic,
+                        )
+                        .await;
+                        let sample = &detail["probe"];
+                        let code = sample["status"]
+                            .as_u64()
+                            .and_then(|code| u16::try_from(code).ok())
+                            .and_then(|code| StatusCode::from_u16(code).ok());
+                        let ok = sample["ok"] == true;
+                        let elapsed = Duration::from_millis(sample["elapsed_ms"].as_u64().unwrap_or(0));
+                        app.emit(&Uuid::new_v4().to_string(), "health", Some(&channel.id), detail);
+                        // No status means the probe never got an HTTP response (DNS, connect,
+                        // TLS or timeout), which is exactly the outage health checks must catch.
+                        let outcome = match code {
+                            None if ok => continue,
+                            None => Outcome::Failure,
+                            Some(code) if code.is_success() && !ok => Outcome::Failure,
+                            Some(code) => provider::outcome(channel, code, &HeaderMap::new(), None),
+                        };
+                        app.runtime.health_feedback(
+                            channel,
+                            account,
+                            &model,
+                            api,
+                            outcome,
+                            elapsed,
+                            &snapshot.settings,
+                        );
+                    }
                 }
             }
         }

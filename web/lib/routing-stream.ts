@@ -4,7 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import { adminPath } from "./api";
 import type { RouteEvent } from "./types";
 
-const retainedEvents = 150;
+// About 10 events per request, so this keeps roughly the last 60 requests on screen.
+const retainedEvents = 600;
+// Events can arrive hundreds per second under load; commit them to React at most this often.
+const flushIntervalMs = 150;
 
 async function readStream(body: ReadableStream<Uint8Array>, receive: (event: RouteEvent) => void) {
   const reader = body.getReader();
@@ -67,7 +70,15 @@ export function useRoutingStream(active: boolean, onSessionExpired: () => void) 
     if (!active) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    let pending: RouteEvent[] = [];
     let retryMs = 1000;
+    function flush() {
+      flushTimer = undefined;
+      const batch = pending;
+      pending = [];
+      if (batch.length) setEvents((previous) => [...previous, ...batch].slice(-retainedEvents));
+    }
     async function connect() {
       try {
         const headers = new Headers({ Accept: "text/event-stream" });
@@ -86,7 +97,8 @@ export function useRoutingStream(active: boolean, onSessionExpired: () => void) 
         await readStream(response.body, (event) => {
           if (controller.signal.aborted || event.seq <= cursor.current) return;
           cursor.current = event.seq;
-          setEvents((previous) => [...previous.slice(-(retainedEvents - 1)), event]);
+          pending.push(event);
+          flushTimer ??= setTimeout(flush, flushIntervalMs);
         });
       } catch {
         if (controller.signal.aborted) return;
@@ -97,7 +109,7 @@ export function useRoutingStream(active: boolean, onSessionExpired: () => void) 
       retryMs = Math.min(15000, retryMs * 2);
     }
     void connect();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); clearTimeout(flushTimer); };
   }, [active, onSessionExpired]);
   return { events, connection: active ? connection : "paused" as const };
 }

@@ -14,10 +14,10 @@ import {
   Server,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { errorMessage, useApi, useResource } from "../lib/api";
 import { useRoutingStream } from "../lib/routing-stream";
-import { apiLabels, formatDate, formatMs, label, outcomeLabel, query } from "../lib/types";
+import { apiLabels, errorLabel, formatDate, formatMs, label, outcomeLabel, query } from "../lib/types";
 import type { Channel, RouteEvent } from "../lib/types";
 import { Badge, Button, Details, Empty, ErrorBox, Input, Loading, Panel, PanelLink, Switch, cn } from "./ui";
 
@@ -296,6 +296,135 @@ function EventList({
   );
 }
 
+type RequestGroup = {
+  id: string;
+  events: RouteEvent[];
+  latest: RouteEvent;
+  model?: string;
+  channelId?: string;
+  finished?: { outcome?: string; status?: number; elapsed_ms?: number; error?: string };
+  failovers: number;
+};
+
+/** Collapses the flat event stream into one entry per request, most recently active first. */
+function groupByRequest(events: RouteEvent[]): RequestGroup[] {
+  const groups = new Map<string, RequestGroup>();
+  for (const event of events) {
+    let group = groups.get(event.request_id);
+    if (!group) {
+      group = { id: event.request_id, events: [], latest: event, failovers: 0 };
+      groups.set(event.request_id, group);
+    }
+    group.events.push(event);
+    group.latest = event;
+    const detail = (event.detail ?? {}) as Record<string, unknown>;
+    if (event.stage === "model_mapped" && typeof detail.model === "string") group.model = detail.model;
+    if (event.stage === "health" && typeof detail.model === "string") group.model ??= detail.model;
+    if (event.channel_id) group.channelId = event.channel_id;
+    if (event.stage === "failover") group.failovers += 1;
+    if (event.stage === "finished") group.finished = detail as RequestGroup["finished"];
+  }
+  return [...groups.values()].sort((left, right) => right.latest.seq - left.latest.seq);
+}
+
+const stageShort: Record<string, string> = {
+  received: "接收",
+  model_mapped: "映射",
+  session_identified: "会话",
+  candidates_filtered: "筛选",
+  prefix_matched: "前缀",
+  channel_selected: "选路",
+  upstream_sent: "发送",
+  upstream_response: "响应",
+  first_token: "首包",
+  failover: "切换",
+  migration: "迁移",
+  finished: "结束",
+  health: "探测",
+};
+
+function RequestRow({
+  group,
+  names,
+  replay,
+}: {
+  group: RequestGroup;
+  names: Map<string, string>;
+  replay: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const finished = group.finished;
+  const status = finished
+    ? eventStatus(group.events.find((event) => event.stage === "finished"))
+    : { text: group.latest.stage === "health" ? descriptions.health : "进行中", tone: "neutral" as const };
+  const dotColor = {
+    bad: "bg-[var(--danger)]",
+    warn: "bg-[var(--warning)]",
+    good: "bg-[var(--success)]",
+    neutral: finished ? "bg-[var(--border-strong)]" : "bg-[var(--primary)] animate-pulse",
+  }[status.tone];
+  const stages = group.events.map((event) => event.stage);
+
+  return (
+    <div className="px-4 py-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 items-start gap-3">
+          <span className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", dotColor)} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <strong className="font-semibold text-[var(--text)]">{group.model ?? "未知模型"}</strong>
+              {group.channelId && <Badge>{names.get(group.channelId) ?? group.channelId}</Badge>}
+              <Badge tone={status.tone}>{status.text}</Badge>
+              {finished?.status != null && <span className="text-[var(--text-muted)]">HTTP {finished.status}</span>}
+              {finished?.elapsed_ms != null && <span className="text-[var(--text-muted)]">{formatMs(finished.elapsed_ms)}</span>}
+              {group.failovers > 0 && <Badge tone="warn">切换 {group.failovers} 次</Badge>}
+              {finished?.error && <span className="text-[var(--danger)]">{errorLabel(finished.error)}</span>}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--text-muted)]">
+              <span>{formatDate(group.latest.at)}</span>
+              <code className="mono">{group.id}</code>
+            </div>
+            <ol aria-label="已经过的阶段" className="mt-1.5 flex flex-wrap items-center gap-1">
+              {stages.map((stage, index) => (
+                <li
+                  key={`${stage}-${index}`}
+                  className={cn(
+                    "rounded px-1.5 py-0.5 text-[10px]",
+                    stage === "failover"
+                      ? "bg-[var(--warning-soft)] text-[var(--warning)]"
+                      : "bg-[var(--surface-muted)] text-[var(--text-secondary)]",
+                  )}
+                >
+                  {stageShort[stage] ?? label(stage)}
+                </li>
+              ))}
+            </ol>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-expanded={open}
+            icon={<ChevronDown className={cn("h-3.5 w-3.5 transition-transform", open && "rotate-180")} />}
+            onClick={() => setOpen((value) => !value)}
+          >
+            {open ? "收起" : "事件"}
+          </Button>
+          <Button variant="ghost" size="xs" icon={<History className="h-3.5 w-3.5" />} onClick={() => replay(group.id)}>
+            回放
+          </Button>
+        </div>
+      </div>
+      {open && (
+        <div className="mt-2 rounded-lg border border-[var(--border)]">
+          <EventList events={group.events} names={names} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Replay({ id, names, reduced }: { id: string; names: Map<string, string>; reduced: boolean }) {
   const api = useApi();
   const [events, setEvents] = useState<RouteEvent[]>();
@@ -436,9 +565,10 @@ export function Routing({ requestId, onSessionExpired }: { requestId?: string; o
   const [reduced, setReduced] = useState(false);
   const [searchId, setSearchId] = useState(requestId ?? "");
   const channels = useResource<Channel[]>("/channels");
-  const names = new Map((channels.data ?? []).map((c) => [c.id, c.name]));
+  const names = useMemo(() => new Map((channels.data ?? []).map((c) => [c.id, c.name])), [channels.data]);
   const { events, connection } = useRoutingStream(!requestId && !paused, onSessionExpired);
   const current = events[events.length - 1];
+  const requests = useMemo(() => groupByRequest(events), [events]);
 
   function replay(value: string) {
     router.push(query("/routing", { request_id: value }));
@@ -502,9 +632,13 @@ export function Routing({ requestId, onSessionExpired }: { requestId?: string; o
           >
             <RouteGraph event={current} names={names} reduced={reduced} />
           </Panel>
-          <Panel title="实时事件流" detail={`最近 ${events.length} 条`}>
-            {events.length ? (
-              <EventList events={[...events].reverse()} activeSeq={current?.seq} names={names} replay={replay} />
+          <Panel title="实时请求流" detail={`最近 ${requests.length} 个请求 · ${events.length} 条事件`}>
+            {requests.length ? (
+              <div className="divide-y divide-[var(--border)]">
+                {requests.map((group) => (
+                  <RequestRow key={group.id} group={group} names={names} replay={replay} />
+                ))}
+              </div>
             ) : (
               <Empty title={paused ? "事件流已暂停" : "等待新的路由事件…"} />
             )}

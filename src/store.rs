@@ -5,7 +5,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, QueryBuilder};
 
-use crate::{crypto::Crypto, now, types::*};
+use crate::{
+    crypto::Crypto,
+    now,
+    proxy::{probe_target_matches, ModelProbeSample},
+    types::*,
+};
 
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -16,7 +21,17 @@ type Filters = HashMap<String, String>;
 
 impl Store {
     pub(crate) async fn connect(url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new().connect(url).await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(
+                std::env::var("RELAY_DB_POOL_SIZE")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(16),
+            )
+            // Fail fast on the request path instead of queueing behind an exhausted pool.
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect(url)
+            .await?;
         sqlx::migrate!().run(&pool).await?;
         Ok(Self { pool })
     }
@@ -122,6 +137,14 @@ impl Store {
             .into_iter()
             .map(|(mut data, encrypted_key)| {
                 data["key"] = Value::String(crypto.open(&encrypted_key)?);
+                if let Some(keys) = data.get_mut("upstream_keys") {
+                    for key in keys.as_array_mut().context("upstream keys must be an array")? {
+                        let encrypted = key["encrypted_key"]
+                            .as_str()
+                            .context("missing encrypted upstream key")?;
+                        key["key"] = Value::String(crypto.open(encrypted)?);
+                    }
+                }
                 Ok(serde_json::from_value(data)?)
             })
             .collect::<Result<_>>()?;
@@ -147,9 +170,28 @@ impl Store {
     pub(crate) async fn save_channel(&self, channel: &Channel, crypto: &Crypto) -> Result<()> {
         let encrypted_key = crypto.seal(&channel.key)?;
         let mut data = serde_json::to_value(channel)?;
-        data.as_object_mut()
-            .context("channel must serialize as an object")?
-            .remove("key");
+        let fields = data
+            .as_object_mut()
+            .context("channel must serialize as an object")?;
+        fields.remove("key");
+        if channel.upstream_keys.is_empty() {
+            fields.remove("upstream_keys");
+        } else {
+            let keys = fields
+                .get_mut("upstream_keys")
+                .and_then(Value::as_array_mut)
+                .context("upstream keys must serialize as an array")?;
+            for value in keys {
+                let fields = value
+                    .as_object_mut()
+                    .context("upstream key must serialize as an object")?;
+                let key = fields.remove("key").context("missing upstream key")?;
+                let key = key
+                    .as_str()
+                    .context("upstream key must serialize as a string")?;
+                fields.insert("encrypted_key".into(), Value::String(crypto.seal(key)?));
+            }
+        }
         sqlx::query(
             "WITH saved AS (
                 INSERT INTO channels (id, data, encrypted_key) VALUES ($1, $2, $3)
@@ -325,15 +367,116 @@ impl Store {
                     Ok((id, at, log))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mut query =
-                QueryBuilder::<Postgres>::new("INSERT INTO request_logs (request_id, at, data) ");
+            // Roll up only rows that were actually inserted, so a retried batch never double counts.
+            let mut query = QueryBuilder::<Postgres>::new(
+                "WITH inserted AS (INSERT INTO request_logs (request_id, at, data) ",
+            );
             query.push_values(rows, |mut row, (id, at, log)| {
                 row.push_bind(id).push_bind(at).push_bind(log);
             });
-            query.push(" ON CONFLICT (request_id) DO NOTHING");
+            query.push(
+                " ON CONFLICT (request_id) DO NOTHING RETURNING at, data)
+                INSERT INTO usage_hourly AS u (hour, key_id, model, channel_id, requests, success, failed,
+                    input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens,
+                    total_tokens, cost_usd, priced)
+                SELECT (at / 3600) * 3600, coalesce(data->>'key_id', ''), coalesce(data->>'model', ''),
+                    coalesce(data->>'channel_id', ''), count(*),
+                    count(*) FILTER (WHERE data->>'outcome' = 'success'),
+                    count(*) FILTER (WHERE data->>'outcome' = 'failed'),
+                    coalesce(sum((data->'usage'->>'input_tokens')::double precision), 0),
+                    coalesce(sum((data->'usage'->>'output_tokens')::double precision), 0),
+                    coalesce(sum((data->'usage'->>'cached_tokens')::double precision), 0),
+                    coalesce(sum((data->'usage'->>'cache_write_tokens')::double precision), 0),
+                    coalesce(sum((data->'usage'->>'reasoning_tokens')::double precision), 0),
+                    coalesce(sum((data->'usage'->>'total_tokens')::double precision), 0),
+                    coalesce(sum((data->>'cost_usd')::double precision), 0),
+                    count(*) FILTER (WHERE data ? 'cost_usd')
+                FROM inserted GROUP BY 1, 2, 3, 4
+                ON CONFLICT (hour, key_id, model, channel_id) DO UPDATE SET
+                    requests = u.requests + EXCLUDED.requests,
+                    success = u.success + EXCLUDED.success,
+                    failed = u.failed + EXCLUDED.failed,
+                    input_tokens = u.input_tokens + EXCLUDED.input_tokens,
+                    output_tokens = u.output_tokens + EXCLUDED.output_tokens,
+                    cached_tokens = u.cached_tokens + EXCLUDED.cached_tokens,
+                    cache_write_tokens = u.cache_write_tokens + EXCLUDED.cache_write_tokens,
+                    reasoning_tokens = u.reasoning_tokens + EXCLUDED.reasoning_tokens,
+                    total_tokens = u.total_tokens + EXCLUDED.total_tokens,
+                    cost_usd = u.cost_usd + EXCLUDED.cost_usd,
+                    priced = u.priced + EXCLUDED.priced",
+            );
             query.build().execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Deletes telemetry older than the cutoffs and expired affinity rows, in small batches so
+    /// pruning never holds long locks against the request-path writers.
+    pub(crate) async fn prune(&self, logs_before: Option<i64>, events_before: i64) -> Result<u64> {
+        const CHUNK: u64 = 5_000;
+        let mut jobs = vec![
+            (
+                "DELETE FROM routing_events WHERE seq IN
+                 (SELECT seq FROM routing_events WHERE at < $1 LIMIT 5000)",
+                events_before,
+            ),
+            (
+                "DELETE FROM affinity_records WHERE (kind, key) IN
+                 (SELECT kind, key FROM affinity_records WHERE expires_at <= $1 LIMIT 5000)",
+                now(),
+            ),
+        ];
+        if let Some(cutoff) = logs_before {
+            jobs.push((
+                "DELETE FROM request_logs WHERE request_id IN
+                 (SELECT request_id FROM request_logs WHERE at < $1 LIMIT 5000)",
+                cutoff,
+            ));
+        }
+        let mut removed = 0;
+        for (sql, cutoff) in jobs {
+            loop {
+                let deleted = sqlx::query(sql)
+                    .bind(cutoff)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+                removed += deleted;
+                if deleted < CHUNK {
+                    break;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) async fn put_prefixes(&self, entries: &[(String, Value, i64)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // One upsert may not touch the same row twice, so keep only the latest entry per key.
+        let mut latest: HashMap<&str, (&Value, i64)> = HashMap::with_capacity(entries.len());
+        for (key, value, until) in entries {
+            latest.insert(key, (value, *until));
+        }
+        let rows: Vec<_> = latest.into_iter().collect();
+        for chunk in rows.chunks(1_000) {
+            let mut query = QueryBuilder::<Postgres>::new(
+                "INSERT INTO affinity_records (kind, key, data, expires_at) ",
+            );
+            query.push_values(chunk, |mut row, (key, (value, until))| {
+                row.push_bind("prefix")
+                    .push_bind(*key)
+                    .push_bind(*value)
+                    .push_bind(*until);
+            });
+            query.push(
+                " ON CONFLICT (kind, key) DO UPDATE SET data = EXCLUDED.data,
+                  expires_at = GREATEST(affinity_records.expires_at, EXCLUDED.expires_at)",
+            );
+            query.build().execute(&self.pool).await?;
+        }
         Ok(())
     }
 
@@ -358,6 +501,26 @@ impl Store {
         .await?)
     }
 
+    pub(crate) async fn affinity_many(
+        &self,
+        kind: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, Value>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(String, Value)> = sqlx::query_as(
+            "SELECT key, data || jsonb_build_object('expires_at', expires_at) FROM affinity_records
+             WHERE kind = $1 AND key = ANY($2) AND expires_at > $3",
+        )
+        .bind(kind)
+        .bind(keys)
+        .bind(now())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub(crate) async fn list(&self, kind: &str, filters: &Filters) -> Result<Value> {
         match kind {
             "logs" => {
@@ -365,6 +528,13 @@ impl Store {
                 filter_logs(&mut query, filters)?;
                 query.push(" ORDER BY at DESC, request_id DESC");
                 paginate(&mut query, filters, 100)?;
+                let rows: Vec<Value> = query.build_query_scalar().fetch_all(&self.pool).await?;
+                Ok(Value::Array(rows))
+            }
+            "logs_export" => {
+                let mut query = QueryBuilder::new("SELECT data FROM request_logs WHERE true");
+                filter_logs(&mut query, filters)?;
+                query.push(" ORDER BY at DESC, request_id DESC LIMIT 50000");
                 let rows: Vec<Value> = query.build_query_scalar().fetch_all(&self.pool).await?;
                 Ok(Value::Array(rows))
             }
@@ -444,6 +614,67 @@ impl Store {
         Ok(serde_json::to_value(events)?)
     }
 
+    pub(crate) async fn recent_model_probes(&self, snapshot: &Snapshot) -> Result<Vec<Value>> {
+        let mut routes_by_channel = HashMap::<&str, Vec<&ModelRoute>>::new();
+        for route in snapshot.routes.iter().filter(|route| route.enabled) {
+            routes_by_channel.entry(&route.channel_id).or_default().push(route);
+        }
+
+        let mut channels = Vec::new();
+        let mut keys = Vec::new();
+        let mut generations = Vec::new();
+        for channel in snapshot.channels.iter().filter(|channel| {
+            channel.enabled && routes_by_channel.contains_key(channel.id.as_str())
+        }) {
+            for account in channel.accounts() {
+                channels.push(account.channel_id.to_owned());
+                keys.push(account.id.to_owned());
+                generations.push(account.generation.to_owned());
+            }
+        }
+        if channels.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let events: Vec<(i64, String, Value)> = sqlx::query_as(
+            "SELECT at, channel_id, detail FROM (
+                 SELECT e.at, e.seq, e.channel_id, e.detail,
+                        row_number() OVER (
+                            PARTITION BY e.channel_id, a.key_id, e.detail->>'model', e.detail->>'api'
+                            ORDER BY e.at DESC, e.seq DESC
+                        ) AS sample_number
+                 FROM routing_events AS e
+                 JOIN unnest($2::text[], $3::text[], $4::text[]) AS a(channel_id, key_id, generation)
+                   ON e.channel_id = a.channel_id
+                      AND e.detail->>'upstream_key_id' = a.key_id
+                      AND e.detail->>'credential_generation' = a.generation
+                 WHERE e.stage = 'health' AND e.at >= $1
+             ) AS recent WHERE sample_number <= 8 ORDER BY at, seq",
+        )
+        .bind(now() - 86_400)
+        .bind(channels)
+        .bind(keys)
+        .bind(generations)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut probes = Vec::new();
+        for (at, channel_id, detail) in &events {
+            let Some(sample) = ModelProbeSample::from_event(*at, channel_id, detail) else {
+                continue;
+            };
+            let Some(routes) = routes_by_channel.get(channel_id.as_str()) else {
+                continue;
+            };
+            if routes.iter().any(|route| {
+                route.apis.contains(&sample.api) && probe_target_matches(route, sample.model)
+            }) {
+                probes.push(serde_json::to_value(sample)?);
+            }
+        }
+        Ok(probes)
+    }
+
     async fn aggregate(&self, kind: &str, filters: &Filters) -> Result<Value> {
         let mut query = QueryBuilder::new(
             "WITH filtered AS (
@@ -473,6 +704,14 @@ impl Store {
                 'billed_uncached_input_tokens', sum((data->'usage'->>'billed_uncached_input_tokens')::numeric),
                 'reasoning_tokens', sum((data->'usage'->>'reasoning_tokens')::numeric),
                 'cost', sum((data->'usage'->>'cost')::double precision),
+                'cost_usd', coalesce(sum((data->>'cost_usd')::double precision), 0),
+                'priced', count(*) FILTER (WHERE data ? 'cost_usd'),
+                'unpriced', count(*) FILTER (WHERE NOT data ? 'cost_usd' AND data ? 'usage' AND jsonb_typeof(data->'usage') = 'object'),
+                'legacy_input_tokens', coalesce(sum((data->'usage'->>'input_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+                'legacy_output_tokens', coalesce(sum((data->'usage'->>'output_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+                'legacy_cached_tokens', coalesce(sum((data->'usage'->>'cached_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+                'legacy_cache_write_tokens', coalesce(sum((data->'usage'->>'cache_write_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+                'legacy_cost', sum((data->'usage'->>'cost')::double precision) FILTER (WHERE NOT data ? 'cost_usd'),
                 'avg_elapsed_ms', avg((data->>'elapsed_ms')::double precision),
                 'p95_elapsed_ms', percentile_cont(0.95) WITHIN GROUP (ORDER BY (data->>'elapsed_ms')::double precision),
                 'avg_ttft_ms', avg((data->>'ttft_ms')::double precision),
@@ -528,13 +767,13 @@ impl Store {
         &self,
         filters: &Filters,
         bucket_secs: i64,
-    ) -> Result<Vec<(i64, Option<String>, Value)>> {
+    ) -> Result<Vec<(i64, Option<String>, Option<String>, Value)>> {
         let bucket = bucket_secs.max(5);
         let mut query = QueryBuilder::new("SELECT ((at / ");
         query.push_bind(bucket);
         query.push(") * ");
         query.push_bind(bucket);
-        query.push(")::bigint AS bucket, data->>'model' AS model, jsonb_build_object(
+        query.push(")::bigint AS bucket, data->>'model' AS model, data->>'channel_id' AS channel_id, jsonb_build_object(
             'requests', count(*),
             'success', count(*) FILTER (WHERE data->>'outcome' = 'success'),
             'failed', count(*) FILTER (WHERE data->>'outcome' = 'failed'),
@@ -549,17 +788,80 @@ impl Store {
             'reasoning_tokens', coalesce(sum((data->'usage'->>'reasoning_tokens')::numeric), 0),
             'total_tokens', coalesce(sum((data->'usage'->>'total_tokens')::numeric), 0),
             'cost', sum((data->'usage'->>'cost')::double precision),
+            'cost_usd', coalesce(sum((data->>'cost_usd')::double precision), 0),
+            'priced', count(*) FILTER (WHERE data ? 'cost_usd'),
+            'unpriced', count(*) FILTER (WHERE NOT data ? 'cost_usd' AND data ? 'usage' AND jsonb_typeof(data->'usage') = 'object'),
+            'legacy_input_tokens', coalesce(sum((data->'usage'->>'input_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+            'legacy_output_tokens', coalesce(sum((data->'usage'->>'output_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+            'legacy_cached_tokens', coalesce(sum((data->'usage'->>'cached_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+            'legacy_cache_write_tokens', coalesce(sum((data->'usage'->>'cache_write_tokens')::double precision) FILTER (WHERE NOT data ? 'cost_usd'), 0),
+            'legacy_cost', sum((data->'usage'->>'cost')::double precision) FILTER (WHERE NOT data ? 'cost_usd'),
             'sum_elapsed_ms', coalesce(sum((data->>'elapsed_ms')::double precision), 0),
             'cnt_elapsed', count(data->>'elapsed_ms'),
             'sum_ttft_ms', coalesce(sum((data->>'ttft_ms')::double precision), 0),
             'cnt_ttft', count(data->>'ttft_ms')
         ) FROM request_logs WHERE true");
         filter_logs(&mut query, filters)?;
-        query.push(" GROUP BY bucket, model ORDER BY bucket ASC");
+        query.push(" GROUP BY bucket, model, channel_id ORDER BY bucket ASC");
         Ok(query
-            .build_query_as::<(i64, Option<String>, Value)>()
+            .build_query_as::<(i64, Option<String>, Option<String>, Value)>()
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    pub(crate) async fn append_audit(&self, action: &str, target: &str, detail: &Value) -> Result<()> {
+        sqlx::query("INSERT INTO audit_log (at, action, target, detail) VALUES ($1, $2, $3, $4)")
+            .bind(now())
+            .bind(action)
+            .bind(target)
+            .bind(detail)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn audit_entries(&self, limit: i64, offset: i64) -> Result<Value> {
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('id', id, 'at', at, 'action', action, 'target', target) || detail
+             FROM audit_log ORDER BY at DESC, id DESC LIMIT $1 OFFSET $2",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Value::Array(rows))
+    }
+
+    /// Daily totals from the permanent hourly rollups, shifted into the viewer's time zone.
+    pub(crate) async fn daily_usage(
+        &self,
+        since: i64,
+        tz_offset_secs: i64,
+        key_id: Option<&str>,
+    ) -> Result<Vec<(i64, i64, f64, f64)>> {
+        Ok(sqlx::query_as(
+            "SELECT ((hour + $2) / 86400)::bigint AS day, sum(requests)::bigint,
+                    sum(total_tokens)::double precision, sum(cost_usd)::double precision
+             FROM usage_hourly
+             WHERE hour >= $1 AND ($3::text IS NULL OR key_id = $3)
+             GROUP BY day ORDER BY day",
+        )
+        .bind(since)
+        .bind(tz_offset_secs)
+        .bind(key_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Spend per key since `since`, from the permanent rollups (used for key budgets).
+    pub(crate) async fn key_spend(&self, since: i64) -> Result<Vec<(String, f64)>> {
+        Ok(sqlx::query_as(
+            "SELECT key_id, sum(cost_usd)::double precision FROM usage_hourly
+             WHERE hour >= $1 AND key_id <> '' GROUP BY key_id",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub(crate) async fn put_affinity(
@@ -583,7 +885,7 @@ impl Store {
         .await?;
         anyhow::ensure!(
             result.rows_affected() == 1,
-            "resource already belongs to a different channel generation"
+            "resource already belongs to a different upstream credential generation"
         );
         Ok(())
     }
@@ -630,6 +932,34 @@ impl Store {
         };
         Ok(result.rows_affected() == 1)
     }
+}
+
+/// Postgres `jsonb` rejects U+0000, so a single client-supplied NUL would fail a whole batch.
+pub(crate) fn scrub_nul(value: &mut Value) {
+    match value {
+        Value::String(text) if text.contains('\0') => *text = text.replace('\0', "\u{FFFD}"),
+        Value::Array(items) => items.iter_mut().for_each(scrub_nul),
+        Value::Object(map) => {
+            if map.keys().any(|key| key.contains('\0')) {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, value)| (key.replace('\0', "\u{FFFD}"), value))
+                    .collect();
+            }
+            map.values_mut().for_each(scrub_nul);
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn scrub_nul_replaces_nested_strings_and_keys() {
+    let mut value = json!({"model": "a\u{0}b", "k\u{0}": [{"x": "\u{0}"}], "n": 1});
+    scrub_nul(&mut value);
+    assert_eq!(
+        value,
+        json!({"model": "a\u{FFFD}b", "k\u{FFFD}": [{"x": "\u{FFFD}"}], "n": 1})
+    );
 }
 
 fn deserialize_rows<T: DeserializeOwned>(rows: Vec<Value>) -> Result<Vec<T>> {
@@ -723,7 +1053,7 @@ mod tests {
     async fn configuration_round_trips_credentials(pool: PgPool) -> Result<()> {
         let store = Store { pool };
         let crypto = Crypto::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")?;
-        let channel = Channel {
+        let mut channel = Channel {
             id: "channel".into(),
             key: "provider-secret".into(),
             ..Channel::default()
@@ -741,6 +1071,7 @@ mod tests {
                 .fetch_one(&store.pool)
                 .await?;
         assert!(data.get("key").is_none());
+        assert!(data.get("upstream_keys").is_none());
         assert_ne!(encrypted, channel.key);
 
         let snapshot = store.snapshot(&crypto).await?;
@@ -748,11 +1079,103 @@ mod tests {
         assert_eq!(snapshot.channels[0].key, channel.key);
         assert_eq!(snapshot.routes[0].id, route.id);
 
+        channel.upstream_keys.push(UpstreamKey {
+            id: "extra".into(),
+            name: "Extra account".into(),
+            generation: "extra-generation".into(),
+            key: "extra-provider-secret".into(),
+        });
+        store.save_channel(&channel, &crypto).await?;
+        let data: Value = sqlx::query_scalar("SELECT data FROM channels")
+            .fetch_one(&store.pool)
+            .await?;
+        let extra = &data["upstream_keys"][0];
+        assert!(extra.get("key").is_none());
+        assert_eq!(
+            crypto.open(extra["encrypted_key"].as_str().unwrap())?,
+            channel.upstream_keys[0].key
+        );
+        let snapshot = store.snapshot(&crypto).await?;
+        let extra = &snapshot.channels[0].upstream_keys[0];
+        assert_eq!(extra.id, "extra");
+        assert_eq!(extra.name, "Extra account");
+        assert_eq!(extra.generation, "extra-generation");
+        assert_eq!(extra.key, "extra-provider-secret");
+
         store.delete("channel", &channel.id).await?;
         let snapshot = store.snapshot(&crypto).await?;
-        assert_eq!(snapshot.version, initial + 3);
+        assert_eq!(snapshot.version, initial + 4);
         assert!(snapshot.channels.is_empty());
         assert!(snapshot.routes.is_empty());
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL DATABASE_URL with database creation privileges"]
+    async fn prefix_batches_dedupe_lookup_and_prune(pool: PgPool) -> Result<()> {
+        let store = Store { pool };
+        let live = now() + 600;
+        // Duplicate keys in one batch must not trip "ON CONFLICT cannot affect row a second time".
+        store
+            .put_prefixes(&[
+                ("a".into(), json!({"depth": 1}), live - 10),
+                ("a".into(), json!({"depth": 2}), live),
+                ("b".into(), json!({"depth": 1}), now() - 1),
+            ])
+            .await?;
+        let found = store
+            .affinity_many("prefix", &["a".into(), "b".into(), "missing".into()])
+            .await?;
+        assert_eq!(found.len(), 1, "expired and missing keys are not returned");
+        assert_eq!(found["a"]["depth"], 2);
+        assert_eq!(found["a"]["expires_at"], live);
+
+        let mut log = json!({"request_id": "old", "at": 1, "model": "x\u{0}y"});
+        scrub_nul(&mut log);
+        store.append_logs(&[log, json!({"request_id": "new", "at": now()})]).await?;
+        let removed = store.prune(Some(now() - 60), now() - 60).await?;
+        assert_eq!(removed, 2, "one stale log and one expired prefix");
+        let remaining: Vec<String> = sqlx::query_scalar("SELECT request_id FROM request_logs")
+            .fetch_all(&store.pool)
+            .await?;
+        assert_eq!(remaining, ["new"]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL DATABASE_URL with database creation privileges"]
+    async fn rollups_count_each_log_once_and_feed_daily_spend_and_audit(pool: PgPool) -> Result<()> {
+        let store = Store { pool };
+        let hour = now() / 3600 * 3600;
+        let log = |id: &str, cost: Option<f64>| {
+            let mut log = json!({"request_id": id, "at": hour + 5, "key_id": "k", "model": "m",
+                "channel_id": "c", "outcome": "success",
+                "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}});
+            if let Some(cost) = cost {
+                log["cost_usd"] = json!(cost);
+            }
+            log
+        };
+        store.append_logs(&[log("a", Some(0.5)), log("b", None)]).await?;
+        // A retried batch re-sends "a"; it must not be counted twice.
+        store.append_logs(&[log("a", Some(0.5)), log("c", Some(0.25))]).await?;
+        let (requests, priced, cost, tokens): (i64, i64, f64, f64) = sqlx::query_as(
+            "SELECT requests, priced, cost_usd, total_tokens FROM usage_hourly WHERE key_id = 'k'",
+        )
+        .fetch_one(&store.pool)
+        .await?;
+        assert_eq!((requests, priced, cost, tokens), (3, 2, 0.75, 330.0));
+
+        let daily = store.daily_usage(hour - 86_400, 0, Some("k")).await?;
+        assert_eq!(daily.len(), 1);
+        assert_eq!((daily[0].1, daily[0].2), (3, 330.0));
+        assert!(store.daily_usage(hour - 86_400, 0, Some("other")).await?.is_empty());
+        assert_eq!(store.key_spend(hour).await?, [("k".to_owned(), 0.75)]);
+
+        store.append_audit("PUT /settings", "/settings", &json!({"status": 200})).await?;
+        let audit = store.audit_entries(10, 0).await?;
+        assert_eq!(audit[0]["action"], "PUT /settings");
+        assert_eq!(audit[0]["status"], 200);
         Ok(())
     }
 
@@ -835,6 +1258,78 @@ mod tests {
             )
             .await?;
         assert_eq!(usage["requests"], 1);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL DATABASE_URL with database creation privileges"]
+    async fn recent_probes_cap_history_for_each_current_model_key_and_api(
+        pool: PgPool,
+    ) -> Result<()> {
+        let store = Store { pool };
+        let snapshot = Snapshot {
+            channels: vec![Channel {
+                id: "channel".into(),
+                generation: "current".into(),
+                upstream_keys: vec![UpstreamKey {
+                    id: "extra".into(),
+                    generation: "extra-current".into(),
+                    name: String::new(),
+                    key: String::new(),
+                }],
+                ..Channel::default()
+            }],
+            routes: vec![ModelRoute {
+                channel_id: "channel".into(),
+                model: "public/*".into(),
+                upstream_model: "provider/*".into(),
+                ..ModelRoute::default()
+            }],
+            ..Snapshot::default()
+        };
+        let event = |seq, at, key, generation, api, model, source| RouteEvent {
+            seq,
+            request_id: "probe-request".into(),
+            at,
+            stage: "health".into(),
+            channel_id: Some("channel".into()),
+            detail: json!({
+                "model": model, "api": api, "upstream_key_id": key,
+                "credential_generation": generation, "source": source,
+                "probe": {"ok": true, "elapsed_ms": seq},
+            }),
+        };
+        let at = now();
+        let mut events = (1..=10)
+            .map(|seq| event(seq, at, "channel", "current", "chat", "provider/model", "automatic"))
+            .collect::<Vec<_>>();
+        events.push(event(11, at, "channel", "stale", "chat", "provider/model", "manual"));
+        events.push(event(12, at, "channel", "current", "responses", "provider/model", "manual"));
+        events.push(event(13, at, "extra", "extra-current", "chat", "provider/model", "manual"));
+        events.push(event(14, at, "channel", "current", "chat", "provider/other", "manual"));
+        events.push(event(15, at - 86_401, "channel", "current", "chat", "provider/model", "manual"));
+        events.push(event(16, at, "channel", "current", "chat", "unmapped", "manual"));
+        let mut legacy = event(17, at, "channel", "current", "chat", "provider/model", "automatic");
+        legacy
+            .detail
+            .as_object_mut()
+            .unwrap()
+            .remove("credential_generation");
+        events.push(legacy);
+        store.append_events(&events).await?;
+
+        let probes = store.recent_model_probes(&snapshot).await?;
+        let samples: Vec<_> = probes
+            .iter()
+            .map(|sample| sample["elapsed_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(samples, [3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14]);
+        assert_eq!(probes[0]["source"], "automatic");
+        assert_eq!(probes[8]["source"], "manual");
+        assert_eq!(probes[9]["upstream_key_id"], "extra");
+        assert!(probes[0].get("credential_generation").is_none());
+        let health = store.list("health", &Filters::new()).await?;
+        assert_eq!(health.as_array().unwrap().len(), events.len());
         Ok(())
     }
 }

@@ -44,6 +44,19 @@ export function errorMessage(error: unknown): string {
 export const ApiContext = createContext(admin);
 export function useApi() { return useContext(ApiContext); }
 
+/** The admin session's CSRF token, for requests that cannot go through `admin()` (e.g. streams). */
+export const CsrfContext = createContext<string | undefined>(undefined);
+export function useCsrf() { return useContext(CsrfContext); }
+
+export function useDebounced<T>(value: T, delayMs: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return settled;
+}
+
 export interface Resource<T> {
   data: T | undefined;
   error: string | undefined;

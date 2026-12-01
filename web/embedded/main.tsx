@@ -21,7 +21,8 @@ function App() {
   const channel = singleParam(searchParams, "channel");
   const upstream = singleParam(searchParams, "upstream");
   const modelSeed = channel !== undefined && upstream !== undefined ? { channel, upstream } : undefined;
-  return <Console section={section.slug} requestId={requestId} modelSeed={modelSeed} />;
+  const create = singleParam(searchParams, "new") === "1";
+  return <Console section={section.slug} requestId={requestId} modelSeed={modelSeed} create={create} />;
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

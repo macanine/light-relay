@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use url::{Host, Url};
 
 use crate::routing::Outcome;
-use crate::types::{Api, Channel, Provider};
+use crate::types::{Api, Channel, Provider, Settings};
 
 const USER_AGENT: &str = concat!("light-relay/", env!("CARGO_PKG_VERSION"));
 const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -131,6 +131,29 @@ fn inference_base(mut base: Url, provider: Provider) -> Url {
     base
 }
 
+/// Capability flags the gateway verified itself. Upstream listings never carry them, so they are
+/// stripped from fresh listings and carried over from the saved catalog on every refresh.
+const VERIFIED_FIELDS: [&str; 2] = ["verified_conversions", "verified_features"];
+
+fn copy_verified_flags(entry: &mut Value, saved: &Value) {
+    for field in VERIFIED_FIELDS {
+        if let Some(flags) = saved.get(field) {
+            entry[field] = flags.clone();
+        }
+    }
+}
+
+pub(crate) fn keep_verified_flags(catalog: &mut [Value], saved: &[Value]) {
+    for entry in catalog {
+        if let Some(previous) = entry["id"]
+            .as_str()
+            .and_then(|id| model_metadata(saved, id))
+        {
+            copy_verified_flags(entry, previous);
+        }
+    }
+}
+
 fn model_metadata<'a>(catalog: &'a [Value], model: &str) -> Option<&'a Value> {
     catalog
         .iter()
@@ -220,13 +243,14 @@ fn metadata_endpoint(channel: &Channel, resource: &str, allow_http: bool) -> Res
 
 pub(crate) fn authenticate(
     mut builder: RequestBuilder,
-    channel: &Channel,
+    provider: Provider,
+    key: &str,
     session: Option<&str>,
 ) -> RequestBuilder {
-    if !channel.key.is_empty() {
-        builder = builder.bearer_auth(&channel.key);
+    if !key.is_empty() {
+        builder = builder.bearer_auth(key);
     }
-    if channel.provider == Provider::OpencodeGo {
+    if provider == Provider::OpencodeGo {
         builder = builder.header(reqwest::header::USER_AGENT, USER_AGENT);
         if let Some(session) = session {
             builder = builder.header("x-opencode-session", session);
@@ -278,7 +302,7 @@ fn has_cache_breakpoint(items: &Value) -> bool {
         .any(|part| effective(&part["prompt_cache_breakpoint"]))
 }
 
-fn for_items<'a>(value: &'a Value) -> impl Iterator<Item = &'a Value> {
+fn for_items(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
@@ -538,6 +562,19 @@ impl CacheRetention {
         };
         (minutes * 60, minutes * 60)
     }
+
+    /// Settings with affinity TTLs left at 0 ("automatic") resolved for this provider and model.
+    pub(crate) fn affinity_settings(self, settings: &Settings, provider: Provider, model: &str) -> Settings {
+        let (session_secs, prefix_secs) = self.affinity_seconds(provider, model);
+        let mut resolved = settings.clone();
+        if settings.session_ttl_secs == 0 {
+            resolved.session_ttl_secs = session_secs;
+        }
+        if settings.prefix_ttl_secs == 0 {
+            resolved.prefix_ttl_secs = prefix_secs;
+        }
+        resolved
+    }
 }
 
 fn retry_after(headers: &HeaderMap) -> Duration {
@@ -761,7 +798,7 @@ async fn fetch_metadata(
     limit: usize,
 ) -> Result<(StatusCode, Value)> {
     let url = metadata_endpoint(channel, resource, allow_http)?;
-    let response = authenticate(clients.client(channel)?.get(url), channel, None)
+    let response = authenticate(clients.client(channel)?.get(url), channel.provider, &channel.key, None)
         .timeout(diagnostic_timeout(channel))
         .send()
         .await
@@ -786,7 +823,7 @@ fn catalog_items(body: Value) -> std::result::Result<Vec<Value>, DiagnosticError
     let mut ids = std::collections::HashSet::with_capacity(items.len());
     for item in &mut items {
         let fields = item.as_object_mut().ok_or(DiagnosticError::Invalid)?;
-        for field in ["verified_conversions", "verified_features"] {
+        for field in VERIFIED_FIELDS {
             fields.remove(field);
         }
     }
@@ -1034,6 +1071,7 @@ fn probe_payload(provider: Provider, api: Api, model: &str, stream: bool) -> Val
 async fn infer_for_probe(
     client: &Client,
     channel: &Channel,
+    key: &str,
     url: Url,
     body: Value,
     api: Api,
@@ -1042,7 +1080,7 @@ async fn infer_for_probe(
     let start = Instant::now();
     let session =
         (channel.provider == Provider::OpencodeGo).then(|| uuid::Uuid::new_v4().to_string());
-    let response = match authenticate(client.post(url), channel, session.as_deref())
+    let response = match authenticate(client.post(url), channel.provider, key, session.as_deref())
         .timeout(diagnostic_timeout(channel))
         .json(&body)
         .send()
@@ -1121,6 +1159,7 @@ async fn infer_for_probe(
 pub(crate) async fn health_probe(
     clients: &Clients,
     channel: &Channel,
+    key: &str,
     model: &str,
     api: Api,
     allow_http: bool,
@@ -1133,6 +1172,7 @@ pub(crate) async fn health_probe(
             infer_for_probe(
                 &client,
                 channel,
+                key,
                 url,
                 probe_payload(channel.provider, api, model, false),
                 api,
@@ -1179,11 +1219,7 @@ pub(crate) async fn probe(
         Some(items) => model_metadata(items, model).map(|entry| {
             let mut entry = entry.clone();
             if let Some(saved) = saved {
-                for field in ["verified_conversions", "verified_features"] {
-                    if let Some(flags) = saved.get(field) {
-                        entry[field] = flags.clone();
-                    }
-                }
+                copy_verified_flags(&mut entry, saved);
             }
             entry
         }),
@@ -1204,6 +1240,7 @@ pub(crate) async fn probe(
                     infer_for_probe(
                         client,
                         channel,
+                        &channel.key,
                         url.clone(),
                         probe_payload(channel.provider, api, model, stream),
                         api,
@@ -1460,7 +1497,7 @@ mod tests {
             ..Channel::default()
         };
         let request = |channel: &Channel| {
-            authenticate(clients.client(channel).unwrap().get(&origin), channel, None)
+            authenticate(clients.client(channel).unwrap().get(&origin), channel.provider, &channel.key, None)
                 .timeout(Duration::from_millis(channel.timeout_ms))
         };
         let first: Value = request(&channel).send().await.unwrap().json().await.unwrap();

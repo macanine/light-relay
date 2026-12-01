@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Activity,
   ChevronDown,
   ChevronRight,
   Layers,
@@ -19,7 +20,6 @@ import {
   Badge,
   Button,
   Card,
-  ChannelHealthBadge,
   DeleteDialog,
   Drawer,
   Empty,
@@ -37,6 +37,7 @@ import {
   cn,
   useAction,
 } from "./ui";
+import { ProbeDrawer, RouteProbeSummary } from "./model-health";
 
 export type ModelSeed = { channel: string; upstream: string };
 
@@ -339,12 +340,13 @@ export function Models({ seed }: { seed?: ModelSeed }) {
   const action = useAction();
   const routes = useResource<ModelRoute[]>("/models");
   const channels = useResource<Channel[]>("/channels");
-  const health = useResource<Health>("/health");
+  const health = useResource<Health>("/health?probes=1");
 
   const [view, setView] = useState<"grouped" | "flat">("grouped");
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [probe, setProbe] = useState<{ title: string; routes: ModelRoute[] }>();
   const [dialog, setDialog] = useState<
     | { kind: "create"; publicModel?: string }
     | { kind: "edit" | "delete"; route: ModelRoute }
@@ -353,7 +355,6 @@ export function Models({ seed }: { seed?: ModelSeed }) {
 
   const channelList = channels.data ?? [];
   const channelMap = useMemo(() => new Map(channelList.map((c) => [c.id, c])), [channelList]);
-  const runtimeMap = health.data?.routing?.channels ?? {};
   const data = routes.data ?? [];
 
   const term = search.trim().toLowerCase();
@@ -469,7 +470,7 @@ export function Models({ seed }: { seed?: ModelSeed }) {
             description="建议前往「渠道管理」打开渠道抽屉的「模型与映射」批量勾选或导入，也可直接在此手动添加。"
             action={
               !data.length && (
-                <PanelLink href={channelList.length ? "/channels" : "/channels"}>前往渠道管理配置映射</PanelLink>
+                <PanelLink href={channelList.length ? "/channels" : "/channels?new=1"}>前往渠道管理配置映射</PanelLink>
               )
             }
           />
@@ -477,7 +478,8 @@ export function Models({ seed }: { seed?: ModelSeed }) {
       ) : view === "grouped" ? (
         <div className="space-y-3">
           {visibleGroups.map(([publicModel, groupRoutes]) => {
-            const isOpen = expanded[publicModel] ?? visibleGroups.length <= 12;
+            // Expanded cards are tall; only auto-expand when the list is short enough to scan.
+            const isOpen = expanded[publicModel] ?? visibleGroups.length <= 6;
             const activeRoutes = groupRoutes.filter((r) => {
               const ch = channelMap.get(r.channel_id);
               return r.enabled && ch?.enabled;
@@ -514,6 +516,10 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                     <Badge tone={activeRoutes.length > 0 ? "good" : "warn"}>
                       启用路由 {activeRoutes.length} / {groupRoutes.length}
                     </Badge>
+                    <RouteProbeSummary routes={groupRoutes} channels={channelMap} health={health.data} />
+                    <Button variant="outline" size="xs" disabled={activeRoutes.length === 0} icon={<Activity className="h-3 w-3" />} onClick={() => setProbe({ title: `模型检测 · ${publicModel}`, routes: groupRoutes })}>
+                      检测模型
+                    </Button>
                     <Button
                       variant="outline"
                       size="xs"
@@ -527,7 +533,8 @@ export function Models({ seed }: { seed?: ModelSeed }) {
 
                 {isOpen && (
                   <div className="space-y-3 border-t border-[var(--border)] p-3 sm:p-4">
-                    <RouteShares routes={groupRoutes} channels={channelMap} />
+                    {/* A share chart for a single route is always 100% and only adds noise. */}
+                    {groupRoutes.length > 1 && <RouteShares routes={groupRoutes} channels={channelMap} />}
                     <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
                     <table className="w-full text-xs">
                       <thead className="bg-[var(--surface-muted)]/50 text-[var(--text-muted)]">
@@ -551,7 +558,6 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                           })
                           .map((route) => {
                             const ch = channelMap.get(route.channel_id);
-                            const rt = runtimeMap[route.channel_id];
                             const effPriority = route.priority ?? ch?.priority ?? 0;
                             const effWeight = route.weight ?? ch?.weight ?? 1;
 
@@ -569,7 +575,7 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                                   <code className="mono text-[var(--text-secondary)]">{route.upstream_model}</code>
                                 </td>
                                 <td className="px-4 py-2.5">
-                                  <ChannelHealthBadge enabled={Boolean(ch?.enabled)} runtime={rt} />
+                                  <RouteProbeSummary routes={[route]} channels={channelMap} health={health.data} />
                                 </td>
                                 <td className="px-4 py-2.5 min-w-[150px]">
                                   <div className="text-[11px] tabular-nums">
@@ -596,6 +602,9 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                                   />
                                 </td>
                                 <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                                  <Button variant="ghost" size="xs" disabled={!route.enabled || !ch?.enabled} onClick={() => setProbe({ title: `路由检测 · ${route.model}`, routes: [route] })}>
+                                    检测
+                                  </Button>
                                   <Button
                                     variant="ghost"
                                     size="xs"
@@ -693,8 +702,12 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                       </td>
                       <td className="px-3 py-2.5">
                         <Enabled enabled={route.enabled} />
+                        <div className="mt-1"><RouteProbeSummary routes={[route]} channels={channelMap} health={health.data} /></div>
                       </td>
                       <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <Button variant="ghost" size="xs" disabled={!route.enabled || !ch?.enabled} onClick={() => setProbe({ title: `路由检测 · ${route.model}`, routes: [route] })}>
+                          检测
+                        </Button>
                         <Button variant="ghost" size="xs" onClick={() => setDialog({ kind: "edit", route })}>
                           编辑
                         </Button>
@@ -714,6 +727,8 @@ export function Models({ seed }: { seed?: ModelSeed }) {
           </div>
         </Panel>
       )}
+
+      {probe && <ProbeDrawer {...probe} channels={channelList} health={health.data} onRefresh={health.refresh} onClose={() => setProbe(undefined)} />}
 
       {(dialog?.kind === "create" || dialog?.kind === "edit") && channels.data && (
         <RouteEditor
