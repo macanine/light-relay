@@ -17,12 +17,13 @@ use crate::{
     crypto::Crypto,
     now,
     store::Store,
-    types::{Api, Channel, ModelRoute, Settings, Snapshot},
+    types::{Api, Channel, ModelRoute, Settings, Snapshot, UpstreamAccount},
 };
 
 const PREFIX_LOOKUP_LIMIT: usize = 64;
 const PREFIX_CLEANUP_SECONDS: i64 = 60;
 const SESSION_CACHE_LIMIT: usize = 10_000;
+const PREFIX_CACHE_LIMIT: usize = 200_000;
 
 struct CachedSession {
     token: String,
@@ -52,11 +53,19 @@ struct ChannelState {
     enabled: bool,
     in_flight: Arc<AtomicUsize>,
     max_concurrency: usize,
+    keys: HashMap<String, KeyState>,
+    selection_clock: u64,
+    weights: HashMap<Api, HashMap<String, i64>>,
+}
+
+#[derive(Default)]
+struct KeyState {
+    generation: String,
+    last_selected: u64,
     throttled_until: Option<Instant>,
     unreachable_until: Option<Instant>,
     quarantined_until: Option<Instant>,
     models: HashMap<Api, HashMap<Arc<str>, ModelHealth>>,
-    weights: HashMap<Api, HashMap<String, i64>>,
 }
 
 impl ChannelState {
@@ -66,12 +75,18 @@ impl ChannelState {
             enabled: channel.enabled,
             in_flight: Arc::default(),
             max_concurrency: channel.max_concurrency,
-            throttled_until: None,
-            unreachable_until: None,
-            quarantined_until: None,
-            models: HashMap::new(),
+            keys: HashMap::new(),
+            selection_clock: 0,
             weights: HashMap::new(),
         }
+    }
+}
+
+impl KeyState {
+    fn available(&self, instant: Instant) -> bool {
+        self.quarantined_until.is_none_or(|until| until <= instant)
+            && self.throttled_until.is_none_or(|until| until <= instant)
+            && self.unreachable_until.is_none_or(|until| until <= instant)
     }
 
     fn model(&self, api: Api, model: &str) -> Option<&ModelHealth> {
@@ -141,21 +156,37 @@ impl Scheduler {
             return;
         }
         self.version = Some(snapshot.version);
-        self.channels.retain(|id, state| {
-            snapshot
-                .channels
-                .iter()
-                .any(|channel| channel.id == *id && channel.generation == state.generation)
-        });
+        self.channels
+            .retain(|id, _| snapshot.channels.iter().any(|channel| channel.id == *id));
         for channel in &snapshot.channels {
             let state = self
                 .channels
                 .entry(channel.id.clone())
                 .or_insert_with(|| ChannelState::new(channel));
+            state.generation.clone_from(&channel.generation);
+            state.keys.retain(|id, key| {
+                channel
+                    .account(id)
+                    .is_some_and(|account| account.generation == key.generation)
+            });
+            for account in channel.accounts() {
+                if !state.keys.contains_key(account.id) {
+                    state.keys.insert(
+                        account.id.to_owned(),
+                        KeyState {
+                            generation: account.generation.to_owned(),
+                            ..KeyState::default()
+                        },
+                    );
+                }
+            }
             state.enabled = channel.enabled;
             let slots = self.slots.max(1);
-            state.max_concurrency = channel.max_concurrency / slots
-                + usize::from(self.slot < channel.max_concurrency % slots);
+            // Every replica keeps at least one slot; a zero share would make the channel
+            // permanently unroutable on that replica (e.g. max_concurrency=1 with 2 replicas).
+            state.max_concurrency = (channel.max_concurrency / slots
+                + usize::from(self.slot < channel.max_concurrency % slots))
+            .max(1);
             state.weights.clear();
         }
     }
@@ -225,6 +256,8 @@ impl ModelHealth {
 pub(crate) struct Selection<'a> {
     pub route: &'a ModelRoute,
     pub channel: &'a Channel,
+    pub channel_index: usize,
+    pub account_index: usize,
     pub permit: Permit,
     pub prefix_depth: usize,
     pub affinity: bool,
@@ -258,6 +291,7 @@ pub(crate) enum Outcome {
 struct Candidate {
     route_index: usize,
     channel_index: usize,
+    account_index: usize,
     effective_weight: i64,
     prefix_depth: usize,
     affinity: bool,
@@ -294,7 +328,7 @@ impl Routing {
                 continue;
             };
             let (Some(id), Some(generation), Some(expires_at)) = (
-                value["channel_id"].as_str(),
+                affinity_account_id(&value),
                 value["generation"].as_str(),
                 value["expires_at"].as_i64(),
             ) else {
@@ -361,7 +395,9 @@ impl Routing {
         excluded: &HashSet<String>,
     ) -> Option<Selection<'a>> {
         let instant = Instant::now();
-        let time = now();
+        // Prefix lookups touch the shared DashMap; do them before taking the global scheduler
+        // lock so a concurrent prefix cleanup can never stall every routing decision.
+        let depths = self.prefix_depths(snapshot, eligible, prefix);
         let mut scheduler = self.scheduler.lock().expect("routing state poisoned");
         scheduler.observe(snapshot);
         let Scheduler {
@@ -373,11 +409,15 @@ impl Routing {
         let mut highest_configured = None;
         let mut best_rank = None;
         let mut preserve_affinity = false;
+        let preferred = preferred
+            .filter(|_| hard.is_none() && snapshot.settings.affinity)
+            .map(|token| {
+                token.split_once('\0').map_or((token, None), |(id, generation)| {
+                    (id, Some(generation))
+                })
+            });
         for (route_index, &route) in eligible.iter().enumerate() {
-            if !route.enabled
-                || !route.apis.contains(&api)
-                || hard.is_some_and(|id| id != route.channel_id)
-            {
+            if !route.enabled || !route.apis.contains(&api) {
                 continue;
             }
             let Some((channel_index, channel)) = snapshot
@@ -388,6 +428,9 @@ impl Routing {
             else {
                 continue;
             };
+            if hard.is_some_and(|id| channel.account(id).is_none()) {
+                continue;
+            }
             let priority = route.priority.unwrap_or(channel.priority);
             let base_weight = route.weight.unwrap_or(channel.weight);
             if base_weight == 0 || channel.max_concurrency == 0 {
@@ -395,45 +438,55 @@ impl Routing {
             }
             highest_configured =
                 Some(highest_configured.map_or(priority, |top: i32| top.max(priority)));
-            if excluded.contains(&channel.id) {
-                continue;
-            }
-            let Some(state) = channels.get(&channel.id).filter(|state| {
-                state.enabled
-                    && state.generation == channel.generation
-                    && state.quarantined_until.is_none_or(|until| until <= instant)
-                    && state.throttled_until.is_none_or(|until| until <= instant)
-                    && state.unreachable_until.is_none_or(|until| until <= instant)
-            }) else {
+            let Some(state) = channels
+                .get(&channel.id)
+                .filter(|state| state.enabled && state.generation == channel.generation)
+            else {
                 continue;
             };
             let target = upstream_model(route, model);
-            let health = state.model(api, &target);
-            if health.is_some_and(|health| !health.available(instant)) {
-                continue;
-            }
-            let affinity = hard.is_none()
-                && snapshot.settings.affinity
-                && preferred.is_some_and(|token| match token.split_once('\0') {
-                    Some((id, generation)) => id == channel.id && generation == channel.generation,
-                    None => token == channel.id,
-                });
+            let mut best_account: Option<(_, _, _, _)> = None;
             let limit = channel.max_concurrency.min(state.max_concurrency);
             let active = state.in_flight.load(Ordering::Relaxed);
-            if active >= limit {
-                preserve_affinity |= affinity;
-                continue;
+            for (account_index, account) in channel.accounts().enumerate() {
+                if hard.is_some_and(|id| id != account.id) || excluded.contains(account.id) {
+                    continue;
+                }
+                let Some(key) = state.keys.get(account.id).filter(|key| {
+                    key.generation == account.generation && key.available(instant)
+                }) else {
+                    continue;
+                };
+                let health = key.model(api, &target);
+                if health.is_some_and(|health| !health.available(instant)) {
+                    continue;
+                }
+                let affinity = preferred.is_some_and(|(id, generation)| {
+                    id == account.id && generation.map_or(account_index == 0, |generation| {
+                        generation == account.generation
+                    })
+                });
+                if active >= limit {
+                    preserve_affinity |= affinity;
+                    continue;
+                }
+                let prefix_depth = depths.get(account.id).copied().unwrap_or(0);
+                let rank = (
+                    snapshot.settings.failover && affinity,
+                    if affinity { 0 } else { prefix_depth },
+                    affinity,
+                    std::cmp::Reverse(key.last_selected),
+                );
+                if best_account.as_ref().is_none_or(|(best, ..)| rank > *best) {
+                    best_account = Some((rank, account_index, prefix_depth, health));
+                }
             }
-            let prefix_depth = if snapshot.settings.prefix {
-                self.prefix_depth_at(prefix, channel, time)
-            } else {
-                0
+            let Some(((forced, prefix_rank, affinity, _), account_index, prefix_depth, health)) =
+                best_account
+            else {
+                continue;
             };
-            let rank = (
-                snapshot.settings.failover && affinity,
-                priority,
-                if affinity { 0 } else { prefix_depth },
-            );
+            let rank = (forced, priority, prefix_rank);
             if best_rank.is_some_and(|best| rank < best) {
                 continue;
             }
@@ -449,6 +502,7 @@ impl Routing {
             candidates.push(Candidate {
                 route_index,
                 channel_index,
+                account_index,
                 effective_weight,
                 prefix_depth,
                 affinity,
@@ -504,6 +558,7 @@ impl Routing {
         let Candidate {
             route_index,
             channel_index,
+            account_index,
             prefix_depth,
             affinity,
             ..
@@ -514,7 +569,13 @@ impl Routing {
             .get_mut(&channel.id)
             .expect("winner channel exists");
         let target = upstream_model(route, model);
-        let (health, model) = state.model_mut(api, &target);
+        let account = channel.account_at(account_index);
+        let key = state.keys.get_mut(account.id).expect("winner account exists");
+        if !affinity && prefix_depth == 0 && hard.is_none() {
+            state.selection_clock += 1;
+            key.last_selected = state.selection_clock;
+        }
+        let (health, model) = key.model_mut(api, &target);
         let probe = health
             .open_until
             .map(|_| Arc::clone(health.probe.get_or_insert_with(|| Arc::new(()))));
@@ -523,6 +584,8 @@ impl Routing {
         Some(Selection {
             route,
             channel,
+            channel_index,
+            account_index,
             permit: Permit {
                 in_flight: Arc::clone(&state.in_flight),
                 probe,
@@ -545,6 +608,7 @@ impl Routing {
     ) {
         self.feedback_permit(
             selection.channel,
+            selection.channel.account_at(selection.account_index),
             &selection.permit,
             outcome,
             elapsed,
@@ -555,6 +619,7 @@ impl Routing {
     pub(crate) fn feedback_permit(
         &self,
         channel: &Channel,
+        account: UpstreamAccount<'_>,
         permit: &Permit,
         outcome: Outcome,
         elapsed: Duration,
@@ -566,6 +631,8 @@ impl Routing {
             .channels
             .get_mut(&channel.id)
             .filter(|state| Arc::ptr_eq(&state.in_flight, &permit.in_flight))
+            .and_then(|state| state.keys.get_mut(account.id))
+            .filter(|key| account.channel_id == channel.id && key.generation == account.generation)
         else {
             return;
         };
@@ -582,9 +649,11 @@ impl Routing {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn health_feedback(
         &self,
         channel: &Channel,
+        account: UpstreamAccount<'_>,
         model: &str,
         api: Api,
         outcome: Outcome,
@@ -597,6 +666,8 @@ impl Routing {
             .channels
             .get_mut(&channel.id)
             .filter(|state| state.generation == channel.generation)
+            .and_then(|state| state.keys.get_mut(account.id))
+            .filter(|key| account.channel_id == channel.id && key.generation == account.generation)
         else {
             return;
         };
@@ -614,16 +685,18 @@ impl Routing {
         let Some(state) = scheduler.channels.get_mut(channel_id) else {
             return false;
         };
-        state.throttled_until = None;
-        state.unreachable_until = None;
-        state.quarantined_until = None;
-        for models in state.models.values_mut() {
-            for health in models.values_mut() {
-                health.failures = 0;
-                health.open_until = None;
-                health.probe = None;
-                health.success_ewma = 1.0;
-                health.epoch = health.epoch.wrapping_add(1);
+        for key in state.keys.values_mut() {
+            key.throttled_until = None;
+            key.unreachable_until = None;
+            key.quarantined_until = None;
+            for models in key.models.values_mut() {
+                for health in models.values_mut() {
+                    health.failures = 0;
+                    health.open_until = None;
+                    health.probe = None;
+                    health.success_ewma = 1.0;
+                    health.epoch = health.epoch.wrapping_add(1);
+                }
             }
         }
         true
@@ -636,40 +709,77 @@ impl Routing {
             .channels
             .iter()
             .map(|(id, state)| {
-                let models = state
-                    .models
-                    .iter()
-                    .flat_map(|(api, models)| {
-                        models.iter().map(move |(model, health)| {
-                            let circuit = match health.open_until {
-                                None => "closed",
-                                Some(until) if until > instant => "open",
-                                Some(_) => "half_open",
-                            };
-                            json!({ "model": model.as_ref(), "api": api, "circuit": circuit,
-                        "failures": health.failures, "probe_active": health.probe_active(),
-                        "cooldown_ms": remaining_ms(health.open_until, instant),
-                        "success_ewma": health.success_ewma, "latency_ms": health.latency_ms })
+                let keys = state.keys.values();
+                let cooldown = |until: fn(&KeyState) -> Option<Instant>| {
+                    keys.clone()
+                        .map(|key| remaining_ms(until(key), instant))
+                        .min()
+                        .unwrap_or(0)
+                };
+                let quarantine_ms = cooldown(|key| key.quarantined_until);
+                let mut models = BTreeMap::new();
+                for key in keys.clone() {
+                    for (api, by_model) in &key.models {
+                        for model in by_model.keys() {
+                            models.entry((*api as u8, model.as_ref())).or_insert_with(|| {
+                                let health = state.keys.iter().min_by_key(|(id, key)| {
+                                    let health = key.model(*api, model);
+                                    (
+                                        !key.available(instant),
+                                        health.is_some_and(|health| !health.available(instant)),
+                                        health.and_then(|health| health.open_until),
+                                        id.as_str(),
+                                    )
+                                }).and_then(|(_, key)| key.model(*api, model));
+                                model_status(*api, model, health, instant)
+                            });
+                        }
+                    }
+                }
+                let mut status = json!({
+                    "generation": state.generation,
+                    "enabled": state.enabled,
+                    "in_flight": state.in_flight.load(Ordering::Relaxed),
+                    "max_concurrency": state.max_concurrency,
+                    "quarantined": quarantine_ms > 0,
+                    "quarantine_ms": quarantine_ms,
+                    "throttle_ms": cooldown(|key| key.throttled_until),
+                    "unreachable_ms": cooldown(|key| key.unreachable_until),
+                    "models": models.into_values().collect::<Vec<_>>(),
+                });
+                if state.keys.len() > 1 {
+                    let upstream_keys = state
+                        .keys
+                        .iter()
+                        .map(|(id, key)| {
+                            let quarantine_ms = remaining_ms(key.quarantined_until, instant);
+                            let models = key
+                                .models
+                                .iter()
+                                .flat_map(|(api, models)| {
+                                    models.iter().map(move |(model, health)| {
+                                        model_status(*api, model, Some(health), instant)
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            (id.clone(), json!({
+                                "available": key.available(instant),
+                                "quarantined": quarantine_ms > 0,
+                                "quarantine_ms": quarantine_ms,
+                                "throttle_ms": remaining_ms(key.throttled_until, instant),
+                                "unreachable_ms": remaining_ms(key.unreachable_until, instant),
+                                "models": models,
+                            }))
                         })
-                    })
-                    .collect::<Vec<_>>();
-                let quarantine_ms = remaining_ms(state.quarantined_until, instant);
-                (
-                    id.clone(),
-                    json!({
-                        "generation": state.generation,
-                        "enabled": state.enabled,
-                        "in_flight": state.in_flight.load(Ordering::Relaxed),
-                        "max_concurrency": state.max_concurrency,
-                        "quarantined": quarantine_ms > 0,
-                        "quarantine_ms": quarantine_ms,
-                        "throttle_ms": remaining_ms(state.throttled_until, instant),
-                        "unreachable_ms": remaining_ms(state.unreachable_until, instant),
-                        "models": models,
-                    }),
-                )
+                        .collect::<serde_json::Map<_, _>>();
+                    status["upstream_keys"] = Value::Object(upstream_keys);
+                    status["available"] =
+                        json!(state.enabled && keys.clone().any(|key| key.available(instant)));
+                }
+                (id.clone(), status)
             })
             .collect::<serde_json::Map<_, _>>();
+        drop(scheduler);
         json!({ "channels": channels, "prefixes": self.prefixes.len() })
     }
 
@@ -744,11 +854,39 @@ impl Routing {
         chain.hashes
     }
 
-    pub(crate) fn prefix_depth(&self, prefix: &[String], channel: &Channel) -> usize {
-        self.prefix_depth_at(prefix, channel, now())
+    pub(crate) fn prefix_depth(&self, prefix: &[String], account: UpstreamAccount<'_>) -> usize {
+        self.prefix_depth_at(prefix, account, now())
     }
 
-    fn prefix_depth_at(&self, prefix: &[String], channel: &Channel, instant: i64) -> usize {
+    fn prefix_depths<'a>(
+        &self,
+        snapshot: &'a Snapshot,
+        eligible: &[&ModelRoute],
+        prefix: &[String],
+    ) -> HashMap<&'a str, usize> {
+        let mut depths = HashMap::new();
+        if !snapshot.settings.prefix || prefix.is_empty() {
+            return depths;
+        }
+        let time = now();
+        for route in eligible {
+            let Some(channel) = snapshot
+                .channels
+                .iter()
+                .find(|channel| channel.id == route.channel_id)
+            else {
+                continue;
+            };
+            for account in channel.accounts() {
+                depths
+                    .entry(account.id)
+                    .or_insert_with(|| self.prefix_depth_at(prefix, account, time));
+            }
+        }
+        depths
+    }
+
+    fn prefix_depth_at(&self, prefix: &[String], account: UpstreamAccount<'_>, instant: i64) -> usize {
         prefix
             .iter()
             .enumerate()
@@ -756,7 +894,7 @@ impl Routing {
             .filter(|(index, _)| prefix_checkpoint(*index, prefix.len()))
             .find_map(|(index, digest)| {
                 let buckets = self.prefixes.get(digest)?;
-                let expires_at = buckets.get(&channel.id)?.get(&channel.generation)?;
+                let expires_at = buckets.get(account.id)?.get(account.generation)?;
                 (*expires_at > instant).then_some(index + 1)
             })
             .unwrap_or(0)
@@ -768,14 +906,24 @@ impl Routing {
                 return Some((entry.token.clone(), entry.version));
             }
         }
-        let record = match store.affinity("session", key).await {
-            Ok(record) => record?,
-            Err(error) => {
+        // Affinity is an optimization: a slow store must not delay routing the request.
+        let record = match tokio::time::timeout(
+            Duration::from_secs(1),
+            store.affinity("session", key),
+        )
+        .await
+        {
+            Ok(Ok(record)) => record?,
+            Ok(Err(error)) => {
                 tracing::warn!(%error, "looking up session affinity failed");
                 return None;
             }
+            Err(_) => {
+                tracing::warn!("looking up session affinity timed out");
+                return None;
+            }
         };
-        let id = record["channel_id"].as_str()?;
+        let id = affinity_account_id(&record)?;
         let generation = record["generation"].as_str()?;
         let version = record["version"].as_i64()?;
         let expiry = record["expires_at"].as_i64()?;
@@ -814,7 +962,7 @@ impl Routing {
         store: &Store,
         key: &str,
         expected: i64,
-        channel: &Channel,
+        account: UpstreamAccount<'_>,
         settings: &Settings,
     ) -> Result<bool> {
         if !settings.affinity || settings.session_ttl_secs == 0 {
@@ -824,12 +972,13 @@ impl Routing {
             .checked_add(1)
             .context("session version overflow")?;
         let expires_at = expiration(now(), settings.session_ttl_secs);
-        let data = json!({ "channel_id": channel.id, "generation": channel.generation, "version": version });
+        let mut data = account.binding();
+        data["version"] = json!(version);
         let updated = store.cas_session(key, expected, &data, expires_at).await?;
         if updated {
             self.cache_session(
                 key,
-                format!("{}\0{}", channel.id, channel.generation),
+                format!("{}\0{}", account.id, account.generation),
                 version,
                 expires_at,
             );
@@ -842,7 +991,7 @@ impl Routing {
     pub(crate) fn remember_prefix(
         &self,
         prefix: &[String],
-        channel: &Channel,
+        account: UpstreamAccount<'_>,
         settings: &Settings,
     ) -> Vec<(String, Value, i64)> {
         if !settings.prefix || settings.prefix_ttl_secs == 0 || prefix.is_empty() {
@@ -859,8 +1008,8 @@ impl Routing {
             .filter_map(|(index, digest)| {
                 if !self.insert_prefix(
                     digest,
-                    &channel.id,
-                    &channel.generation,
+                    account.id,
+                    account.generation,
                     expires_at,
                     renew_after,
                 ) {
@@ -868,12 +1017,13 @@ impl Routing {
                 }
                 let key = format!(
                     "{digest}:{}:{}:{}",
-                    channel.id.len(),
-                    channel.id,
-                    channel.generation
+                    account.id.len(),
+                    account.id,
+                    account.generation
                 );
-                let value = json!({ "channel_id": channel.id, "generation": channel.generation,
-                "depth": index + 1, "expires_at": expires_at });
+                let mut value = account.binding();
+                value["depth"] = json!(index + 1);
+                value["expires_at"] = json!(expires_at);
                 Some((key, value, expires_at))
             })
             .collect()
@@ -913,6 +1063,14 @@ impl Routing {
         if let Some(mut by_channel) = self.prefixes.get_mut(digest) {
             insert(&mut by_channel, id, generation, expires_at, renew_after)
         } else {
+            if self.prefixes.len() >= PREFIX_CACHE_LIMIT {
+                // Bound memory: reclaim expired entries (at most once per cleanup interval),
+                // otherwise skip new digests until space frees up.
+                self.expire_prefixes(now());
+                if self.prefixes.len() >= PREFIX_CACHE_LIMIT {
+                    return false;
+                }
+            }
             let mut by_channel = self.prefixes.entry(digest.to_owned()).or_default();
             insert(&mut by_channel, id, generation, expires_at, renew_after)
         }
@@ -943,6 +1101,25 @@ impl Routing {
     }
 }
 
+fn model_status(api: Api, model: &str, health: Option<&ModelHealth>, instant: Instant) -> Value {
+    let open_until = health.and_then(|health| health.open_until);
+    let circuit = match open_until {
+        None => "closed",
+        Some(until) if until > instant => "open",
+        Some(_) => "half_open",
+    };
+    json!({
+        "model": model,
+        "api": api,
+        "circuit": circuit,
+        "failures": health.map_or(0, |health| health.failures),
+        "probe_active": health.is_some_and(ModelHealth::probe_active),
+        "cooldown_ms": remaining_ms(open_until, instant),
+        "success_ewma": health.map_or(1.0, |health| health.success_ewma),
+        "latency_ms": health.map_or(0.0, |health| health.latency_ms),
+    })
+}
+
 struct PrefixChain<'a> {
     crypto: &'a Crypto,
     seed: String,
@@ -970,6 +1147,12 @@ impl PrefixChain<'_> {
         self.hashes.push(self.hash());
         self.input.clear();
     }
+}
+
+fn affinity_account_id(record: &Value) -> Option<&str> {
+    record["upstream_key_id"]
+        .as_str()
+        .or_else(|| record["channel_id"].as_str())
 }
 
 pub(crate) fn preferred_channel(token: &str) -> Option<&str> {
@@ -1145,6 +1328,9 @@ mod tests {
                 .channels
                 .get_mut("b")
                 .unwrap()
+                .keys
+                .get_mut("b")
+                .unwrap()
                 .model_mut(Api::Chat, "vendor-chat");
             health.open_until = Some(Instant::now());
         }
@@ -1210,6 +1396,86 @@ mod tests {
     }
 
     #[test]
+    fn keys_rotate_without_multiplying_route_weight_or_concurrency() {
+        let runtime = Routing::new();
+        let mut snapshot = fixture();
+        snapshot.settings.prefix_ttl_secs = 300;
+        snapshot.settings.breaker_failures = 1;
+        snapshot.channels[1].max_concurrency = 1;
+        snapshot.channels[1].upstream_keys.push(crate::types::UpstreamKey {
+            id: "a-extra".into(),
+            generation: "v2".into(),
+            name: "Extra".into(),
+            key: "secret-extra".into(),
+        });
+        let sequence = (0..8)
+            .map(|_| {
+                let selected = pick(&runtime, &snapshot, "chat", Api::Chat, None, None).unwrap();
+                (selected.channel_index, selected.account_index)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sequence,
+            [(1, 0), (0, 0), (1, 1), (0, 0), (1, 0), (0, 0), (1, 1), (0, 0)]
+        );
+
+        let preferred = Some("a-extra\0v2");
+        let held = pick(&runtime, &snapshot, "chat", Api::Chat, preferred, None).unwrap();
+        assert_eq!(held.account_index, 1);
+        assert!(held.affinity);
+        assert!(pick(&runtime, &snapshot, "chat", Api::Chat, None, Some("a")).is_none());
+        let overflow = pick(&runtime, &snapshot, "chat", Api::Chat, preferred, None).unwrap();
+        assert_eq!(overflow.channel.id, "b");
+        assert!(overflow.preserve_affinity);
+        drop(held);
+        drop(overflow);
+
+        let prefix = ["digest".to_owned()];
+        let account = snapshot.channels[1].account_at(1);
+        let rows = runtime.remember_prefix(&prefix, account, &snapshot.settings);
+        assert_eq!(rows[0].1["channel_id"], "a");
+        assert_eq!(rows[0].1["upstream_key_id"], "a-extra");
+        assert_eq!(runtime.prefix_depth(&prefix, snapshot.channels[1].account_at(0)), 0);
+        let selected = runtime
+            .select(
+                &snapshot,
+                "chat",
+                Api::Chat,
+                &runtime.matching_routes(&snapshot, "chat", Api::Chat),
+                None,
+                None,
+                &prefix,
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(selected.account_index, 1);
+        assert_eq!(selected.prefix_depth, 1);
+        runtime.feedback(&selected, Outcome::Failure, Duration::ZERO, &snapshot.settings);
+        assert_eq!(runtime.status()["channels"]["a"]["models"][0]["circuit"], "closed");
+        runtime.feedback(
+            &selected,
+            Outcome::Throttle(Duration::from_secs(30)),
+            Duration::ZERO,
+            &snapshot.settings,
+        );
+        drop(selected);
+        assert!(pick(&runtime, &snapshot, "chat", Api::Chat, None, Some("a-extra")).is_none());
+        assert!(pick(&runtime, &snapshot, "chat", Api::Chat, None, Some("a")).is_some());
+        let status = runtime.status();
+        assert_eq!(status["channels"]["a"]["throttle_ms"], 0);
+        assert_eq!(status["channels"]["a"]["upstream_keys"]["a-extra"]["available"], false);
+        assert!(!status.to_string().contains("secret-extra"));
+
+        snapshot.version += 1;
+        snapshot.channels[1].upstream_keys[0].generation = "v3".into();
+        assert_eq!(runtime.prefix_depth(&prefix, snapshot.channels[1].account_at(1)), 0);
+        let stale_preference = pick(&runtime, &snapshot, "chat", Api::Chat, preferred, None).unwrap();
+        assert!(!stale_preference.affinity);
+        drop(stale_preference);
+        assert!(pick(&runtime, &snapshot, "chat", Api::Chat, None, Some("a-extra")).is_some());
+    }
+
+    #[test]
     fn alias_patterns_only_match_a_terminal_wildcard() {
         let runtime = Routing::new();
         let mut snapshot = fixture();
@@ -1264,13 +1530,13 @@ mod tests {
             prefix[0]
         );
 
-        let records = runtime.remember_prefix(&prefix, &snapshot.channels[0], &snapshot.settings);
+        let records = runtime.remember_prefix(&prefix, snapshot.channels[0].account_at(0), &snapshot.settings);
         assert_eq!(records.len(), 4);
         assert_eq!(records[3].1["depth"], 4);
         assert!(runtime
-            .remember_prefix(&prefix, &snapshot.channels[0], &snapshot.settings)
+            .remember_prefix(&prefix, snapshot.channels[0].account_at(0), &snapshot.settings)
             .is_empty());
-        runtime.remember_prefix(&prefix[..1], &snapshot.channels[1], &snapshot.settings);
+        runtime.remember_prefix(&prefix[..1], snapshot.channels[1].account_at(0), &snapshot.settings);
         let selected = runtime
             .select(
                 &snapshot,
@@ -1287,6 +1553,6 @@ mod tests {
         assert_eq!(selected.prefix_depth, 2);
         let mut rotated = snapshot.channels[0].clone();
         rotated.generation = "v2".to_owned();
-        assert_eq!(runtime.prefix_depth(&fork, &rotated), 0);
+        assert_eq!(runtime.prefix_depth(&fork, rotated.account_at(0)), 0);
     }
 }

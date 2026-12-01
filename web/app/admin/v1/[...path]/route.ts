@@ -10,7 +10,11 @@ const requestHeaders = [
   "accept", "content-type", "cookie", "if-match", "last-event-id",
   "origin", "sec-fetch-site", "x-csrf-token",
 ];
-const responseHeaders = ["content-type", "retry-after", "www-authenticate", "etag"];
+const responseHeaders = [
+  "content-type", "retry-after", "www-authenticate", "etag",
+  // Downloads (CSV / config export) and playground request correlation.
+  "content-disposition", "x-gateway-request-id",
+];
 
 async function proxy(request: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
   const { path } = await params;

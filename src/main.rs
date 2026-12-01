@@ -1,5 +1,9 @@
 mod admin;
+mod alerts;
+mod anthropic;
 mod crypto;
+mod limits;
+mod pricing;
 mod protocol;
 mod provider;
 mod proxy;
@@ -48,6 +52,9 @@ pub(crate) struct App {
     pub events: broadcast::Sender<RouteEvent>,
     pub crypto: Crypto,
     pub allow_http: bool,
+    pub limits: limits::KeyLimits,
+    /// Read client IPs from X-Forwarded-For / X-Real-IP (only behind a trusted reverse proxy).
+    pub trust_proxy_headers: bool,
     refresh_lock: Mutex<()>,
     event_no: AtomicI64,
     audit: mpsc::Sender<Write>,
@@ -70,6 +77,10 @@ impl App {
             self.snapshot.store(Arc::new(snapshot));
         }
         Ok(())
+    }
+
+    pub fn body_limit(&self) -> usize {
+        self.body_limit
     }
 
     pub fn emit(&self, request_id: &str, stage: &str, channel_id: Option<&str>, detail: Value) {
@@ -95,80 +106,137 @@ pub(crate) fn now() -> i64 {
         .as_secs() as i64
 }
 
-async fn writer(store: Store, mut input: mpsc::Receiver<Write>) {
-    let mut logs = Vec::with_capacity(64);
-    let mut events = Vec::with_capacity(64);
-    let mut prefixes = Vec::new();
-    let mut delay = tokio::time::interval(Duration::from_millis(75));
-    delay.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            count = input.recv_many_batch(&mut logs, &mut events, &mut prefixes), if logs.len() + events.len() < 64 && prefixes.len() < 512 => {
-                if count == 0 {
-                    let _ = store.append_events(&events).await;
-                    let _ = store.append_logs(&logs).await;
-                    for (key, value, until) in prefixes { let _ = store.put_affinity("prefix", &key, &value, until).await; }
-                    return;
-                }
+/// Rows flushed per write; a full batch is written immediately instead of waiting for the tick.
+const WRITE_BATCH: usize = 512;
+/// Telemetry is best effort: a batch that keeps failing is dropped so it can never stall the writer.
+const WRITE_ATTEMPTS: u32 = 3;
+
+#[derive(Default)]
+struct Batch {
+    logs: Vec<Value>,
+    events: Vec<RouteEvent>,
+    prefixes: Vec<(String, Value, i64)>,
+    failures: u32,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl Batch {
+    fn push(&mut self, item: Write) {
+        match item {
+            Write::Event(mut event) => {
+                store::scrub_nul(&mut event.detail);
+                self.events.push(event);
             }
-            _ = delay.tick() => {
-                if !events.is_empty() {
-                    match store.append_events(&events).await {
-                        Ok(()) => events.clear(),
-                        Err(error) => tracing::warn!(%error, "route event persistence unavailable"),
-                    }
+            Write::Log(mut log) => {
+                store::scrub_nul(&mut log);
+                self.logs.push(log);
+            }
+            Write::Prefixes(entries) => self.prefixes.extend(entries),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.logs.len() + self.events.len() + self.prefixes.len()
+    }
+
+    async fn write(&mut self, store: &Store) -> Result<()> {
+        store.append_events(&self.events).await?;
+        self.events.clear();
+        store.append_logs(&self.logs).await?;
+        self.logs.clear();
+        let current = now();
+        self.prefixes.retain(|(_, _, until)| *until > current);
+        store.put_prefixes(&self.prefixes).await?;
+        self.prefixes.clear();
+        Ok(())
+    }
+
+    async fn flush(&mut self, store: &Store, force: bool) {
+        if self.len() == 0
+            || (!force && self.retry_at.is_some_and(|at| tokio::time::Instant::now() < at))
+        {
+            return;
+        }
+        match self.write(store).await {
+            Ok(()) => {
+                self.failures = 0;
+                self.retry_at = None;
+            }
+            Err(error) => {
+                self.failures += 1;
+                if self.failures >= WRITE_ATTEMPTS || force {
+                    tracing::warn!(%error, dropped = self.len(), "dropping unpersisted telemetry batch");
+                    *self = Self::default();
+                } else {
+                    tracing::warn!(%error, attempt = self.failures, "telemetry persistence failed; retrying");
+                    self.retry_at = Some(
+                        tokio::time::Instant::now() + Duration::from_millis(500 << self.failures),
+                    );
                 }
-                if !logs.is_empty() {
-                    match store.append_logs(&logs).await {
-                        Ok(()) => logs.clear(),
-                        Err(error) => tracing::warn!(%error, "request log persistence unavailable"),
-                    }
-                }
-                let mut finished = 0;
-                for (key, value, until) in &prefixes {
-                    if *until > now() && store.put_affinity("prefix", key, value, *until).await.is_err() { break; }
-                    finished += 1;
-                }
-                prefixes.drain(..finished);
             }
         }
     }
 }
 
-trait WriteBatch {
-    async fn recv_many_batch(
-        &mut self,
-        logs: &mut Vec<Value>,
-        events: &mut Vec<RouteEvent>,
-        prefixes: &mut Vec<(String, Value, i64)>,
-    ) -> usize;
+async fn writer(store: Store, mut input: mpsc::Receiver<Write>) {
+    let mut batch = Batch::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let closed = tokio::select! {
+            received = input.recv() => match received {
+                Some(item) => {
+                    batch.push(item);
+                    while batch.len() < WRITE_BATCH {
+                        let Ok(item) = input.try_recv() else { break };
+                        batch.push(item);
+                    }
+                    if batch.len() < WRITE_BATCH {
+                        continue;
+                    }
+                    false
+                }
+                None => true,
+            },
+            _ = tick.tick() => false,
+        };
+        batch.flush(&store, closed).await;
+        if closed {
+            return;
+        }
+    }
 }
 
-impl WriteBatch for mpsc::Receiver<Write> {
-    async fn recv_many_batch(
-        &mut self,
-        logs: &mut Vec<Value>,
-        events: &mut Vec<RouteEvent>,
-        prefixes: &mut Vec<(String, Value, i64)>,
-    ) -> usize {
-        let Some(first) = self.recv().await else {
-            return 0;
-        };
-        let mut current = Some(first);
-        let mut count = 0;
-        while let Some(item) = current {
-            match item {
-                Write::Event(event) => events.push(event),
-                Write::Log(log) => logs.push(log),
-                Write::Prefixes(entries) => prefixes.extend(entries),
-            }
-            count += 1;
-            if logs.len() + events.len() >= 64 || prefixes.len() >= 512 {
-                break;
-            }
-            current = self.try_recv().ok();
+/// Request-log and routing-event retention in days. Logs default to 30 (0 keeps them forever);
+/// events default to 7 and keep at least 2, since health views read the last 24 hours.
+fn retention_days() -> Result<(u64, u64)> {
+    let read = |name: &str, default: u64| -> Result<u64> {
+        env::var(name).map_or(Ok(default), |value| {
+            value.parse().with_context(|| format!("invalid {name}"))
+        })
+    };
+    Ok((
+        read("RELAY_LOG_RETENTION_DAYS", 30)?,
+        read("RELAY_EVENT_RETENTION_DAYS", 7)?.max(2),
+    ))
+}
+
+async fn prune(store: Store, (log_days, event_days): (u64, u64)) {
+    let mut cycle = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(3600),
+    );
+    cycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        cycle.tick().await;
+        let current = now();
+        let logs_before = (log_days > 0).then(|| current - (log_days * 86_400) as i64);
+        let events_before = current - (event_days * 86_400) as i64;
+        match store.prune(logs_before, events_before).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "pruned expired telemetry"),
+            Err(error) => tracing::warn!(%error, "telemetry pruning failed"),
         }
-        count
     }
 }
 
@@ -228,6 +296,8 @@ async fn main() -> Result<()> {
         events: broadcast::channel(1024).0,
         crypto,
         allow_http: env::var("RELAY_ALLOW_HTTP").as_deref() == Ok("1"),
+        limits: limits::KeyLimits::default(),
+        trust_proxy_headers: env::var("RELAY_TRUST_PROXY_HEADERS").as_deref() == Ok("1"),
         refresh_lock: Mutex::new(()),
         event_no: AtomicI64::new(1),
         audit,
@@ -259,9 +329,27 @@ async fn main() -> Result<()> {
         }
     });
     let health = tokio::spawn(proxy::health_checks(Arc::downgrade(&app)));
+    let alerting = tokio::spawn(alerts::watch(Arc::downgrade(&app)));
+    let retention = tokio::spawn(prune(app.store.clone(), retention_days()?));
+    let spend = tokio::spawn({
+        let weak = Arc::downgrade(&app);
+        async move {
+            let mut cycle = tokio::time::interval(limits::SPEND_REFRESH);
+            cycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                cycle.tick().await;
+                let Some(app) = weak.upgrade() else { break };
+                if let Err(error) = app.limits.refresh(&app.store).await {
+                    tracing::warn!(%error, "key spend refresh failed");
+                }
+            }
+        }
+    });
     let mut api = Router::new()
         .route("/v1/chat/completions", post(proxy::chat))
         .route("/v1/responses", post(proxy::responses))
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         .route("/v1/models", get(proxy::models));
     if let Ok(origins) = env::var("RELAY_CORS_ORIGINS") {
         let origins: Vec<HeaderValue> = origins
@@ -275,6 +363,8 @@ async fn main() -> Result<()> {
                 .allow_headers([
                     header::AUTHORIZATION,
                     header::CONTENT_TYPE,
+                    axum::http::HeaderName::from_static("x-api-key"),
+                    axum::http::HeaderName::from_static("anthropic-version"),
                     axum::http::HeaderName::from_static("x-session-id"),
                 ]),
         );
@@ -282,7 +372,7 @@ async fn main() -> Result<()> {
     let router = api
         .nest(
             "/admin/v1",
-            admin::router().layer(DefaultBodyLimit::max(1024 * 1024)),
+            admin::router(app.clone()).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
         .route("/livez", get(|| async { "ok" }))
         .route("/readyz", get(ready))
@@ -295,11 +385,17 @@ async fn main() -> Result<()> {
     )
     .await?;
     tracing::info!(address = %listener.local_addr()?, "light-relay listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
     refresh.abort();
     health.abort();
+    retention.abort();
+    spend.abort();
+    alerting.abort();
     let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
     Ok(())
 }

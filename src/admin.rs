@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -11,7 +11,7 @@ use argon2::{
 };
 use axum::{
     extract::{Path, Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -22,12 +22,17 @@ use axum::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
 
 use crate::{
     now, provider,
-    types::{AccessKey, Api, Channel, ModelPrice, ModelRoute, Provider, RouteEvent, Settings},
+    proxy::{model_probe_detail, resolve_probe_model, ModelProbeSample, ProbeSource},
+    types::{
+        request_cost, AccessKey, Api, Channel, ModelPrice, ModelRoute, Provider, RouteEvent, Settings,
+        UpstreamKey,
+    },
     App,
 };
 
@@ -37,6 +42,7 @@ const INITIAL_PASSWORD: &str = "123456";
 const MAX_PASSWORD_BYTES: usize = 1024;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_LOGIN_ATTEMPTS: usize = 12;
+static MANUAL_PROBES: Semaphore = Semaphore::const_new(6);
 
 #[derive(Default)]
 struct Admin {
@@ -45,7 +51,7 @@ struct Admin {
     origin: Option<Url>,
 }
 
-pub(crate) fn router() -> Router<Arc<App>> {
+pub(crate) fn router(app: Arc<App>) -> Router<Arc<App>> {
     let admin = Arc::new(Admin {
         origin: std::env::var("LIGHT_RELAY_ADMIN_ORIGIN")
             .ok()
@@ -76,9 +82,17 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/logs/{id}", get(log_detail))
         .route("/stats", get(stats))
         .route("/stats/timeseries", get(stats_timeseries))
+        .route("/stats/daily", get(stats_daily))
+        .route("/settings/alert-test", post(alert_test))
         .route("/routing/events", get(routing_events))
         .route("/routing/history", get(routing_history))
         .route("/health", get(health))
+        .route("/health/probes", post(model_probe))
+        .route("/audit", get(audit_log))
+        .route("/playground/chat", post(playground))
+        .route("/pricing/openrouter", get(openrouter_prices))
+        .route("/config/export", get(export_config))
+        .route("/logs/export", get(export_logs))
         .route("/logout", post(logout));
     protected
         .merge(
@@ -88,7 +102,194 @@ pub(crate) fn router() -> Router<Arc<App>> {
                 .route("/password", put(change_password)),
         )
         .layer(Extension(admin))
+        .layer(middleware::from_fn_with_state(app, record_change))
         .layer(middleware::from_fn(no_store))
+}
+
+/// Writes that only read or test upstreams; they change nothing and are not audited.
+const UNAUDITED_WRITES: [&str; 6] = [
+    "/playground/chat",
+    "/channel-models",
+    "/channel-tests",
+    "/channels/test-batch",
+    "/health/probes",
+    "/settings/alert-test",
+];
+
+/// Records every configuration-changing admin call (method, path, outcome, client IP). Bodies are
+/// never stored, so secrets such as upstream keys or passwords cannot reach the audit log.
+async fn record_change(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().trim_start_matches("/admin/v1").to_owned();
+    let ip = crate::limits::client_ip(request.headers(), request.extensions(), app.trust_proxy_headers);
+    let response = next.run(request).await;
+    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && !UNAUDITED_WRITES.contains(&path.as_str())
+    {
+        let detail = json!({
+            "method": method.as_str(),
+            "status": response.status().as_u16(),
+            "ip": ip.map(|ip| ip.to_string()),
+        });
+        let action = format!("{} {}", method.as_str(), path);
+        if let Err(error) = app.store.append_audit(&action, &path, &detail).await {
+            tracing::warn!(%error, "audit log write failed");
+        }
+    }
+    response
+}
+
+/// Chat Completions on behalf of the signed-in admin, routed exactly like client traffic and
+/// logged with key id `playground`.
+async fn playground(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    request: Request,
+) -> Result<Response> {
+    authorize(&app, &admin, request.headers(), true).await?;
+    Ok(crate::proxy::forward(app, request, Api::Chat, crate::proxy::Origin::Playground).await)
+}
+
+/// Suggested prices for every concrete public model, matched against the OpenRouter catalog.
+async fn openrouter_prices(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let catalog = crate::pricing::catalog()
+        .await
+        .map_err(|_| Error(StatusCode::BAD_GATEWAY, "无法获取 OpenRouter 价格目录"))?;
+    let snapshot = app.snapshot.load();
+    let mut models: BTreeMap<&str, (Vec<&str>, Option<Provider>)> = BTreeMap::new();
+    for route in snapshot.routes.iter().filter(|route| !route.model.contains('*')) {
+        let provider = snapshot
+            .channels
+            .iter()
+            .find(|channel| channel.id == route.channel_id)
+            .map(|channel| channel.provider);
+        let entry = models.entry(route.model.as_str()).or_insert((Vec::new(), provider));
+        if !route.upstream_model.contains('*') {
+            entry.0.push(route.upstream_model.as_str());
+        }
+    }
+    let suggestions: Vec<Value> = models
+        .into_iter()
+        .map(|(model, (upstream, provider))| crate::pricing::suggest(&catalog, model, &upstream, provider))
+        .collect();
+    Ok(Json(json!({ "catalog_size": catalog.len(), "suggestions": suggestions })))
+}
+
+async fn audit_log(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let limit = filters.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50_i64).clamp(1, 500);
+    let offset = filters.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0_i64).max(0);
+    Ok(Json(app.store.audit_entries(limit, offset).await.map_err(failed)?))
+}
+
+/// Configuration snapshot for backup or review. Upstream secrets and key digests are omitted.
+async fn export_config(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    let body = json!({
+        "exported_at": now(),
+        "config_version": snapshot.version,
+        "channels": snapshot.channels.iter().map(public_channel).collect::<Vec<_>>(),
+        "routes": snapshot.routes,
+        "keys": snapshot.keys.iter().map(public_key).collect::<Vec<_>>(),
+        "settings": snapshot.settings,
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"light-relay-config.json\""),
+            ),
+        ],
+        serde_json::to_string_pretty(&body).map_err(|error| failed(error.into()))?,
+    )
+        .into_response())
+}
+
+fn csv_field(value: &Value) -> String {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    // Quote every field and neutralize spreadsheet formula prefixes.
+    let text = if text.starts_with(['=', '+', '-', '@']) && !text.parse::<f64>().is_ok() {
+        format!("'{text}")
+    } else {
+        text
+    };
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+/// Request logs matching the usual log filters as CSV, newest first, capped at 50k rows.
+async fn export_logs(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(mut filters): Query<Filters>,
+) -> Result<Response> {
+    authorize(&app, &admin, &headers, false).await?;
+    filters.insert("limit".into(), "50000".into());
+    filters.remove("offset");
+    let rows = app.store.list("logs_export", &filters).await.map_err(failed)?;
+    // Column name and JSON pointer into the stored log record.
+    const COLUMNS: [(&str, &str); 18] = [
+        ("request_id", "/request_id"),
+        ("at", "/at"),
+        ("api", "/api"),
+        ("model", "/model"),
+        ("upstream_model", "/upstream_model"),
+        ("channel_id", "/channel_id"),
+        ("key_id", "/key_id"),
+        ("status", "/status"),
+        ("outcome", "/outcome"),
+        ("error", "/error"),
+        ("input_tokens", "/usage/input_tokens"),
+        ("output_tokens", "/usage/output_tokens"),
+        ("cached_tokens", "/usage/cached_tokens"),
+        ("reasoning_tokens", "/usage/reasoning_tokens"),
+        ("cost_usd", "/cost_usd"),
+        ("ttft_ms", "/ttft_ms"),
+        ("elapsed_ms", "/elapsed_ms"),
+        ("retries", "/retries"),
+    ];
+    let mut csv = String::from("\u{feff}");
+    csv.push_str(&COLUMNS.map(|(name, _)| name).join(","));
+    csv.push('\n');
+    for row in rows.as_array().into_iter().flatten() {
+        let line: Vec<String> = COLUMNS
+            .iter()
+            .map(|(_, pointer)| csv_field(row.pointer(pointer).unwrap_or(&Value::Null)))
+            .collect();
+        csv.push_str(&line.join(","));
+        csv.push('\n');
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"light-relay-logs.csv\""),
+            ),
+        ],
+        csv,
+    )
+        .into_response())
 }
 
 async fn no_store(request: Request, next: Next) -> Response {
@@ -494,10 +695,30 @@ fn public_channel(channel: &Channel) -> Value {
     let fields = value.as_object_mut().unwrap();
     fields.remove("key");
     fields.insert("has_key".into(), json!(!channel.key.is_empty()));
+    let keys: Vec<_> = channel
+        .upstream_keys
+        .iter()
+        .map(|key| json!({"id": key.id, "name": key.name}))
+        .collect();
+    fields.insert("upstream_keys".into(), Value::Array(keys));
     value
 }
 
-fn update_channel_fields(app: &App, previous: &Channel, body: Value) -> Result<Channel> {
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum UpstreamKeyChange {
+    Retain { id: String, name: Option<String> },
+    Add { key: String, name: Option<String> },
+}
+
+fn update_channel_fields(previous: &Channel, mut body: Value, allow_http: bool) -> Result<Channel> {
+    let keys = body
+        .as_object_mut()
+        .ok_or_else(|| bad("请求体应为 JSON 对象"))?
+        .remove("upstream_keys")
+        .map(serde_json::from_value::<Vec<UpstreamKeyChange>>)
+        .transpose()
+        .map_err(|_| bad("上游 API 密钥列表无效"))?;
     let mut channel: Channel = patch(
         previous,
         body,
@@ -528,16 +749,110 @@ fn update_channel_fields(app: &App, previous: &Channel, body: Value) -> Result<C
     {
         return Err(bad("渠道名称、密钥、权重、并发数或超时设置有误"));
     }
-    provider::validate_base_url(&channel.base_url, app.allow_http)
+    provider::validate_base_url(&channel.base_url, allow_http)
         .map_err(|_| bad("上游 API 根地址无效"))?;
-    if previous.generation.is_empty()
-        || previous.provider != channel.provider
-        || previous.base_url != channel.base_url
-        || previous.key != channel.key
-    {
+    let endpoint_changed =
+        previous.provider != channel.provider || previous.base_url != channel.base_url;
+    if previous.generation.is_empty() || endpoint_changed || previous.key != channel.key {
         channel.generation = Uuid::new_v4().to_string();
     }
+    if let Some(keys) = keys {
+        let mut retained: HashMap<_, _> = channel
+            .upstream_keys
+            .drain(..)
+            .map(|key| (key.id.clone(), key))
+            .collect();
+        for change in keys {
+            let key = match change {
+                UpstreamKeyChange::Retain { id, name } => {
+                    let mut key = retained
+                        .remove(&id)
+                        .ok_or_else(|| bad("未知或重复的上游 API 密钥 ID"))?;
+                    if let Some(name) = name {
+                        key.name = name;
+                    }
+                    key
+                }
+                UpstreamKeyChange::Add { key, name } => {
+                    if key.trim().is_empty() {
+                        return Err(bad("请输入新增的上游 API 密钥"));
+                    }
+                    UpstreamKey {
+                        id: Uuid::new_v4().to_string(),
+                        generation: String::new(),
+                        key,
+                        name: name.unwrap_or_default(),
+                    }
+                }
+            };
+            channel.upstream_keys.push(key);
+        }
+    }
+    if !channel.upstream_keys.is_empty() {
+        let mut seen = HashSet::with_capacity(channel.upstream_keys.len() + 1);
+        seen.insert(channel.key.as_str());
+        for key in &mut channel.upstream_keys {
+            if !seen.insert(key.key.as_str()) {
+                return Err(bad("同一渠道不能使用重复的上游 API 密钥"));
+            }
+            if endpoint_changed || key.generation.is_empty() {
+                key.generation = Uuid::new_v4().to_string();
+            }
+        }
+    }
     Ok(channel)
+}
+
+#[cfg(test)]
+#[test]
+fn channel_key_updates_keep_retained_credentials_and_redact_secrets() {
+    let update = |channel: &Channel, body| {
+        update_channel_fields(channel, body, false).unwrap_or_else(|error| panic!("{}", error.1))
+    };
+    let initial = update(
+        &Channel::default(),
+        json!({
+            "name": "Channel",
+            "base_url": "https://api.openai.com/v1",
+            "key": "primary",
+            "upstream_keys": [{"key": "extra", "name": "Extra"}],
+        }),
+    );
+    let extra = &initial.upstream_keys[0];
+    assert_eq!(
+        public_channel(&initial)["upstream_keys"],
+        json!([{"id": extra.id, "name": "Extra"}])
+    );
+    let rotated = update(&initial, json!({"key": "new-primary"}));
+    assert_ne!(rotated.generation, initial.generation);
+    assert_eq!(rotated.upstream_keys[0].generation, extra.generation);
+    let moved = update(
+        &rotated,
+        json!({
+            "base_url": "https://api.openai.com/v2",
+            "upstream_keys": [{"id": extra.id, "name": "Renamed"}, {"key": "another"}],
+        }),
+    );
+    assert_ne!(moved.generation, rotated.generation);
+    assert_eq!(moved.upstream_keys[0].id, extra.id);
+    assert_eq!(moved.upstream_keys[0].name, "Renamed");
+    assert_eq!(moved.upstream_keys[0].key, extra.key);
+    assert_ne!(moved.upstream_keys[0].generation, extra.generation);
+    assert_eq!(moved.upstream_keys[1].key, "another");
+    assert!(update(&moved, json!({"upstream_keys": []}))
+        .upstream_keys
+        .is_empty());
+
+    for keys in [
+        json!([{"id": "unknown"}]),
+        json!([{"id": extra.id}, {"id": extra.id}]),
+        json!([{"id": extra.id, "key": "another"}]),
+        json!([{"key": "primary"}]),
+        json!([{"id": extra.id}, {"key": "extra"}]),
+        json!([{"key": " "}]),
+    ] {
+        assert!(update_channel_fields(&initial, json!({"upstream_keys": keys}), false).is_err());
+    }
 }
 
 fn find_channel(app: &App, id: &str) -> Result<Channel> {
@@ -572,7 +887,7 @@ async fn create_channel(
         id: Uuid::new_v4().to_string(),
         ..Channel::default()
     };
-    let channel = update_channel_fields(&app, &base, body)?;
+    let channel = update_channel_fields(&base, body, app.allow_http)?;
     app.store
         .save_channel(&channel, &app.crypto)
         .await
@@ -593,7 +908,7 @@ async fn update_channel(
     Json(body): Json<Value>,
 ) -> Result<Response> {
     let _guard = write_guard(&app, &admin, &headers).await?;
-    let channel = update_channel_fields(&app, &find_channel(&app, &id)?, body)?;
+    let channel = update_channel_fields(&find_channel(&app, &id)?, body, app.allow_http)?;
     app.store
         .save_channel(&channel, &app.crypto)
         .await
@@ -837,25 +1152,7 @@ async fn refresh_models(
         ));
     }
     if channel.provider == Provider::OpencodeGo {
-        let previous: HashMap<_, _> = channel
-            .catalog
-            .iter()
-            .filter_map(|entry| Some((entry.get("id")?.as_str()?, entry)))
-            .collect();
-        for entry in &mut catalog {
-            let Some(saved) = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| previous.get(id))
-            else {
-                continue;
-            };
-            for field in ["verified_conversions", "verified_features"] {
-                if let Some(flags) = saved.get(field) {
-                    entry[field] = flags.clone();
-                }
-            }
-        }
+        provider::keep_verified_flags(&mut catalog, &channel.catalog);
     }
     channel.catalog = catalog;
     app.store
@@ -900,7 +1197,7 @@ async fn channel_test(
             id: Uuid::new_v4().to_string(),
             ..Channel::default()
         };
-        update_channel_fields(&app, &base, candidate)?
+        update_channel_fields(&base, candidate, app.allow_http)?
     };
     let model = body
         .get("model")
@@ -954,9 +1251,17 @@ async fn channel_test(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BatchTestMode {
+    Catalog,
+    Probe,
+}
+
+#[derive(Deserialize)]
 struct BatchTestBody {
     channel_ids: Option<Vec<String>>,
     model: Option<String>,
+    mode: Option<BatchTestMode>,
 }
 
 async fn batch_channel_test(
@@ -984,6 +1289,8 @@ async fn batch_channel_test(
             .collect(),
     };
     let model = body.model.unwrap_or_default();
+    let catalog_only = matches!(body.mode, Some(BatchTestMode::Catalog));
+    let inference_only = matches!(body.mode, Some(BatchTestMode::Probe));
     let results: Vec<Value> = stream::iter(targets.into_iter().map(|channel| {
         let app = app.clone();
         let model = model.clone();
@@ -998,7 +1305,7 @@ async fn batch_channel_test(
                     .find_map(|entry| entry["id"].as_str().map(str::to_owned))
                     .unwrap_or_default()
             };
-            if chosen_model.is_empty() {
+            if catalog_only || (chosen_model.is_empty() && !inference_only) {
                 match provider::discover(&app.clients, &channel, app.allow_http).await {
                     Ok(items) => json!({
                         "channel_id": channel.id,
@@ -1015,13 +1322,20 @@ async fn batch_channel_test(
                         "mode": "catalog",
                     }),
                 }
+            } else if chosen_model.is_empty() {
+                json!({
+                    "channel_id": channel.id,
+                    "ok": false,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "error": "choose an upstream model to probe inference",
+                    "mode": "probe",
+                })
             } else {
                 let probe = provider::probe(&app.clients, &channel, &chosen_model, app.allow_http).await;
                 let ok = probe["chat"]["non_stream"]["ok"] == true
                     || probe["chat"]["stream"]["ok"] == true
                     || probe["responses"]["non_stream"]["ok"] == true
-                    || probe["responses"]["stream"]["ok"] == true
-                    || probe["model_listing"]["ok"] == true;
+                    || probe["responses"]["stream"]["ok"] == true;
                 json!({
                     "channel_id": channel.id,
                     "ok": ok,
@@ -1163,8 +1477,19 @@ async fn update_settings(
             "quarantine_cooldown_secs",
             "probe_interval_secs",
             "model_prices",
+            "alert_webhook_url",
+            "alert_webhook_format",
         ],
     )?;
+    let webhook = settings.alert_webhook_url.trim();
+    if !webhook.is_empty()
+        && !url::Url::parse(webhook).is_ok_and(|url| matches!(url.scheme(), "https" | "http") && url.host().is_some())
+    {
+        return Err(bad("告警 Webhook 地址无效"));
+    }
+    if !matches!(settings.alert_webhook_format.as_str(), "generic" | "slack" | "feishu" | "dingtalk" | "wecom") {
+        return Err(bad("告警 Webhook 格式无效"));
+    }
     if !(1..=8).contains(&settings.max_attempts)
         || settings.breaker_failures == 0
         || settings.breaker_cooldown_secs == 0
@@ -1199,13 +1524,35 @@ async fn update_settings(
 
 fn public_key(key: &AccessKey) -> Value {
     json!({"id": key.id, "name": key.name, "enabled": key.enabled, "models": key.models,
-        "channel_ids": key.channel_ids, "created_at": key.created_at})
+        "channel_ids": key.channel_ids, "created_at": key.created_at, "expires_at": key.expires_at,
+        "monthly_budget_usd": key.monthly_budget_usd, "rpm_limit": key.rpm_limit,
+        "ip_allowlist": key.ip_allowlist})
 }
 
 fn key_fields(app: &App, base: &AccessKey, body: Value) -> Result<AccessKey> {
-    let mut key: AccessKey = patch(base, body, &["name", "enabled", "models", "channel_ids"])?;
+    let mut key: AccessKey = patch(
+        base,
+        body,
+        &["name", "enabled", "models", "channel_ids", "expires_at", "monthly_budget_usd", "rpm_limit", "ip_allowlist"],
+    )?;
     if key.name.trim().is_empty() || key.models.iter().any(|model| model.trim().is_empty()) {
         return Err(bad("密钥名称或模型范围无效"));
+    }
+    if key.monthly_budget_usd.is_some_and(|budget| !budget.is_finite() || budget <= 0.0) {
+        return Err(bad("月度预算必须为正数"));
+    }
+    if key.rpm_limit == Some(0) {
+        return Err(bad("每分钟请求上限必须大于 0"));
+    }
+    key.ip_allowlist.retain(|rule| !rule.trim().is_empty());
+    for rule in &mut key.ip_allowlist {
+        *rule = rule.trim().to_owned();
+        let address = rule.split('/').next().unwrap_or_default();
+        if address.parse::<std::net::IpAddr>().is_err()
+            || rule.split_once('/').is_some_and(|(_, bits)| bits.parse::<u8>().is_err())
+        {
+            return Err(bad("IP 白名单包含无效的地址或 CIDR"));
+        }
     }
     let snapshot = app.snapshot.load();
     if key.channel_ids.iter().any(|id| {
@@ -1225,7 +1572,15 @@ async fn keys(
 ) -> Result<Response> {
     authorize(&app, &admin, &headers, false).await?;
     let snapshot = app.snapshot.load();
-    let values: Vec<_> = snapshot.keys.iter().map(public_key).collect();
+    let values: Vec<_> = snapshot
+        .keys
+        .iter()
+        .map(|key| {
+            let mut value = public_key(key);
+            value["spent_usd"] = json!(app.limits.spent(&key.id));
+            value
+        })
+        .collect();
     Ok(configuration_at(snapshot.version, json!(values)))
 }
 
@@ -1245,6 +1600,10 @@ async fn create_key(
         models: Vec::new(),
         channel_ids: Vec::new(),
         created_at: now(),
+        expires_at: None,
+        monthly_budget_usd: None,
+        rpm_limit: None,
+        ip_allowlist: Vec::new(),
     };
     let key = key_fields(&app, &base, body)?;
     app.store.save_key(&key).await.map_err(failed)?;
@@ -1300,6 +1659,7 @@ struct ResourceBinding {
     #[serde(alias = "resource_id")]
     raw_id: String,
     channel_id: String,
+    upstream_key_id: Option<String>,
     ttl_secs: Option<i64>,
 }
 
@@ -1315,7 +1675,14 @@ async fn resource_binding(
     if !access_key.allows_channel(&body.channel_id) {
         return Err(bad("所选渠道不在密钥访问范围内"));
     }
-    let channel = find_channel(&app, &body.channel_id)?;
+    let channel = snapshot
+        .channels
+        .iter()
+        .find(|channel| channel.id == body.channel_id)
+        .ok_or_else(missing)?;
+    let account = channel
+        .account(body.upstream_key_id.as_deref().unwrap_or(&channel.id))
+        .ok_or_else(|| bad("所选渠道没有此上游 API 密钥"))?;
     let ttl = body.ttl_secs.unwrap_or(30 * 24 * 60 * 60);
     if body.kind.trim().is_empty()
         || body.raw_id.trim().is_empty()
@@ -1326,17 +1693,16 @@ async fn resource_binding(
     let key = app
         .crypto
         .digest(&json!(["resource", body.key_id, body.kind, body.raw_id]).to_string());
-    let value = json!({"channel_id": channel.id, "generation": channel.generation});
+    let mut value = account.binding();
     let expires_at = now() + ttl;
     app.store
         .put_affinity("resource", &key, &value, expires_at)
         .await
         .map_err(failed)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"channel_id": channel.id, "expires_at": expires_at})),
-    )
-        .into_response())
+    let fields = value.as_object_mut().unwrap();
+    fields.remove("generation");
+    fields.insert("expires_at".into(), json!(expires_at));
+    Ok((StatusCode::CREATED, Json(value)).into_response())
 }
 
 async fn list(
@@ -1408,40 +1774,18 @@ async fn log_detail(
         .ok_or_else(missing)
 }
 
-fn match_price<'a>(
-    prices: &'a BTreeMap<String, ModelPrice>,
-    model: &str,
-) -> Option<&'a ModelPrice> {
-    if let Some(exact) = prices.get(model) {
-        return Some(exact);
-    }
-    prices
-        .iter()
-        .filter_map(|(pattern, price)| {
-            let prefix = pattern.strip_suffix('*')?;
-            model.starts_with(prefix).then_some((prefix.len(), price))
-        })
-        .max_by_key(|(len, _)| *len)
-        .map(|(_, price)| price)
-}
-
+/// Cost for an aggregated row: costs recorded per request, plus a price-table estimate for the
+/// legacy (pre-cost-recording) rows that the aggregate reports separately as `legacy_*` tokens.
 fn estimate_row_cost(row: &Value, model: Option<&str>, prices: &BTreeMap<String, ModelPrice>) -> f64 {
-    if let Some(reported) = row["cost"].as_f64().filter(|c| *c > 0.0) {
-        return reported;
-    }
-    let Some(price) = model.and_then(|name| match_price(prices, name)) else {
-        return 0.0;
-    };
-    let input = row["input_tokens"].as_f64().unwrap_or(0.0);
-    let output = row["output_tokens"].as_f64().unwrap_or(0.0);
-    let cached = row["cached_tokens"].as_f64().unwrap_or(0.0);
-    let cache_write = row["cache_write_tokens"].as_f64().unwrap_or(0.0);
-    let uncached_input = (input - cached).max(0.0);
-    (uncached_input * price.input_per_1m
-        + cached * price.cached_per_1m
-        + cache_write * price.cache_write_per_1m
-        + output * price.output_per_1m)
-        / 1_000_000.0
+    let recorded = row["cost_usd"].as_f64().unwrap_or(0.0);
+    let legacy = json!({
+        "input_tokens": row["legacy_input_tokens"],
+        "output_tokens": row["legacy_output_tokens"],
+        "cached_tokens": row["legacy_cached_tokens"],
+        "cache_write_tokens": row["legacy_cache_write_tokens"],
+        "cost": row["legacy_cost"],
+    });
+    recorded + model.and_then(|name| request_cost(prices, name, &legacy)).map_or(0.0, |(cost, _)| cost)
 }
 
 async fn stats(
@@ -1538,7 +1882,23 @@ async fn stats_timeseries(
     }
 
     let mut buckets: BTreeMap<i64, BucketAgg> = BTreeMap::new();
-    for (ts, model, row) in rows {
+    // Per-bucket breakdowns for the dashboard's stacked model trend and channel activity strips.
+    let mut by_model: BTreeMap<i64, serde_json::Map<String, Value>> = BTreeMap::new();
+    let mut by_channel: BTreeMap<i64, serde_json::Map<String, Value>> = BTreeMap::new();
+    for (ts, model, channel_id, row) in rows {
+        let requests = row["requests"].as_i64().unwrap_or(0);
+        let tokens = row["total_tokens"].as_f64().unwrap_or(0.0);
+        let add = |map: &mut serde_json::Map<String, Value>, name: String, success: i64| {
+            let entry = map.entry(name).or_insert_with(|| json!({"requests": 0, "tokens": 0.0, "success": 0}));
+            entry["requests"] = json!(entry["requests"].as_i64().unwrap_or(0) + requests);
+            entry["tokens"] = json!(entry["tokens"].as_f64().unwrap_or(0.0) + tokens);
+            entry["success"] = json!(entry["success"].as_i64().unwrap_or(0) + success);
+        };
+        let success = row["success"].as_i64().unwrap_or(0);
+        add(by_model.entry(ts).or_default(), model.clone().unwrap_or_default(), success);
+        if let Some(channel) = &channel_id {
+            add(by_channel.entry(ts).or_default(), channel.clone(), success);
+        }
         let agg = buckets.entry(ts).or_default();
         agg.requests += row["requests"].as_i64().unwrap_or(0);
         agg.success += row["success"].as_i64().unwrap_or(0);
@@ -1583,10 +1943,70 @@ async fn stats_timeseries(
                 "estimated_cost": agg.estimated_cost,
                 "avg_elapsed_ms": if agg.cnt_elapsed > 0 { Some(agg.sum_elapsed_ms / agg.cnt_elapsed as f64) } else { None },
                 "avg_ttft_ms": if agg.cnt_ttft > 0 { Some(agg.sum_ttft_ms / agg.cnt_ttft as f64) } else { None },
+                "by_model": by_model.remove(&ts).unwrap_or_default(),
+                "by_channel": by_channel.remove(&ts).unwrap_or_default(),
             })
         })
         .collect();
     Ok(Json(json!({ "bucket_secs": bucket_secs, "series": series })))
+}
+
+#[derive(Deserialize)]
+struct AlertTest {
+    url: String,
+    #[serde(default)]
+    format: String,
+}
+
+async fn alert_test(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Json(body): Json<AlertTest>,
+) -> Result {
+    let _guard = write_guard(&app, &admin, &headers).await?;
+    let alert = crate::alerts::Alert {
+        event: "test",
+        title: "测试告警".into(),
+        text: "如果你收到这条消息，说明告警 Webhook 配置正确。".into(),
+        channel_id: None,
+    };
+    match crate::alerts::send(&crate::alerts::client(), body.url.trim(), &body.format, &alert).await {
+        Ok(()) => Ok(Json(json!({"ok": true}))),
+        Err(error) => Ok(Json(json!({"ok": false, "error": error.to_string()}))),
+    }
+}
+
+async fn stats_daily(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let days: i64 = filters
+        .get("days")
+        .and_then(|value| value.parse().ok())
+        .filter(|days| (1..=731).contains(days))
+        .unwrap_or(371);
+    // Minutes east of UTC, as the browser reports `-getTimezoneOffset()`.
+    let tz_offset = filters
+        .get("tz_offset")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|minutes| minutes.abs() <= 14 * 60)
+        .unwrap_or(0)
+        * 60;
+    let since = (now() + tz_offset) / 86400 * 86400 - (days - 1) * 86400 - tz_offset;
+    let rows = app
+        .store
+        .daily_usage(since, tz_offset, filters.get("key_id").map(String::as_str).filter(|id| !id.is_empty()))
+        .await
+        .map_err(failed)?;
+    let data: Vec<Value> = rows
+        .into_iter()
+        .map(|(day, requests, tokens, cost)| json!({"day": day * 86400 - tz_offset, "requests": requests, "tokens": tokens, "cost_usd": cost}))
+        .collect();
+    Ok(Json(json!({ "since": since, "days": days, "data": data })))
 }
 
 async fn routing_history(
@@ -1602,11 +2022,72 @@ async fn health(
     State(app): State<Arc<App>>,
     Extension(admin): Extension<Arc<Admin>>,
     headers: HeaderMap,
+    Query(filters): Query<Filters>,
 ) -> Result {
     let Json(channels) = list(&app, &admin, &headers, "health", &Filters::new()).await?;
-    Ok(Json(
-        json!({"status": "ok", "version": app.snapshot.load().version, "channels": channels, "routing": app.runtime.status()}),
-    ))
+    let snapshot = app.snapshot.load_full();
+    let mut report = json!({
+        "status": "ok",
+        "version": snapshot.version,
+        "channels": channels,
+        "routing": app.runtime.status(),
+    });
+    if filters.get("probes").is_some_and(|value| value == "1") {
+        report["probes"] = Value::Array(app.store.recent_model_probes(&snapshot).await.map_err(failed)?);
+    }
+    Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelProbeBody {
+    route_id: String,
+    api: Api,
+    upstream_key_id: String,
+    model: Option<String>,
+}
+
+async fn model_probe(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result {
+    authorize(&app, &admin, &headers, true).await?;
+    let body: ModelProbeBody =
+        serde_json::from_slice(&body).map_err(|_| bad("模型检测参数无效"))?;
+    let snapshot = app.snapshot.load_full();
+    let route = snapshot.routes.iter().find(|route| route.id == body.route_id).ok_or_else(missing)?;
+    if !route.enabled || !route.apis.contains(&body.api) {
+        return Err(bad("模型路由未启用或未声明所选协议"));
+    }
+    let channel = snapshot.channels.iter().find(|channel| channel.id == route.channel_id)
+        .filter(|channel| channel.enabled)
+        .ok_or_else(|| bad("上游渠道不存在或未启用"))?;
+    let account = channel.account(&body.upstream_key_id)
+        .ok_or_else(|| bad("该渠道没有所选的上游 API 密钥"))?;
+    let model = resolve_probe_model(route, body.model.as_deref())
+        .ok_or_else(|| bad("请提供与路由匹配的具体公开模型名称"))?;
+    let _permit = MANUAL_PROBES
+        .acquire()
+        .await
+        .expect("manual probe semaphore is never closed");
+    let detail =
+        model_probe_detail(&app, channel, account, &model, body.api, ProbeSource::Manual).await;
+    let event = RouteEvent {
+        seq: 1,
+        request_id: Uuid::new_v4().to_string(),
+        at: now(),
+        stage: "health".into(),
+        channel_id: Some(channel.id.clone()),
+        detail,
+    };
+    let sample = ModelProbeSample::from_event(event.at, &channel.id, &event.detail)
+        .ok_or_else(|| failed(anyhow::anyhow!("invalid model probe result")))?;
+    let result = serde_json::to_value(sample).map_err(|error| failed(error.into()))?;
+    app.store.append_events(std::slice::from_ref(&event)).await.map_err(failed)?;
+    let _ = app.events.send(event);
+    Ok(Json(result))
 }
 
 async fn routing_events(

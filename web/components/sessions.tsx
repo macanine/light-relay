@@ -4,7 +4,7 @@ import { ArrowRightLeft, Link2, Plus } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { useApi, useResource } from "../lib/api";
-import { formatDate, formatNumber, query } from "../lib/types";
+import { formatDate, formatNumber, query, upstreamKeyLabels } from "../lib/types";
 import type { AccessKey, Channel, RouteEvent } from "../lib/types";
 import {
   Button,
@@ -27,6 +27,7 @@ interface SessionRow {
   session_id: string;
   expires_at: number;
   channel_id: string;
+  upstream_key_id?: string;
   version: number;
 }
 
@@ -45,23 +46,26 @@ const resourceOptions = Object.entries(resourceKinds).map(([value, label]) => ({
 const pageSize = 30;
 
 function BindingEditor({
-  channelOptions,
+  channels,
   onClose,
   onSaved,
 }: {
-  channelOptions: { value: string; label: string }[];
+  channels: Channel[];
   onClose: () => void;
   onSaved: (message: string) => void;
 }) {
   const api = useApi();
   const keys = useResource<AccessKey[]>("/keys");
   const action = useAction();
+  const channelOptions = channels.map((channel) => ({ value: channel.id, label: channel.name }));
 
   const [keyId, setKeyId] = useState("");
   const [channelId, setChannelId] = useState(channelOptions[0]?.value ?? "");
+  const [upstreamKeyId, setUpstreamKeyId] = useState("");
   const [kind, setKind] = useState<keyof typeof resourceKinds>("response");
   const [rawId, setRawId] = useState("");
   const [ttlSecs, setTtlSecs] = useState("");
+  const upstreamKeys = channels.find((channel) => channel.id === channelId)?.upstream_keys ?? [];
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -75,6 +79,7 @@ function BindingEditor({
         body: {
           key_id: keyId,
           channel_id: channelId,
+          upstream_key_id: upstreamKeyId || undefined,
           kind,
           raw_id: rawId.trim(),
           ttl_secs: ttlSecs.trim() ? Number(ttlSecs) : undefined,
@@ -87,7 +92,7 @@ function BindingEditor({
   return (
     <Drawer
       title="登记硬资源绑定"
-      subtitle="将上游服务端资源（如 previous_response_id、file_id）绑定到指定渠道账号"
+      subtitle="将上游资源绑定到拥有它的上游密钥"
       widthClass="max-w-lg"
       onClose={onClose}
       footer={
@@ -121,11 +126,26 @@ function BindingEditor({
           <Field label="所属渠道" required>
             <NativeSelect
               value={channelId}
-              onChange={setChannelId}
+              onChange={(value) => {
+                setChannelId(value);
+                setUpstreamKeyId("");
+              }}
               placeholder="请选择渠道"
               options={channelOptions}
             />
           </Field>
+          {upstreamKeys.length > 0 && (
+            <Field label="所属上游密钥" required>
+              <NativeSelect
+                value={upstreamKeyId || channelId}
+                onChange={setUpstreamKeyId}
+                options={[
+                  { value: channelId, label: "主密钥" },
+                  ...upstreamKeys.map((key) => ({ value: key.id, label: key.name || key.id.slice(-8) })),
+                ]}
+              />
+            </Field>
+          )}
           <Field label="资源类型" required>
             <NativeSelect
               value={kind}
@@ -160,9 +180,11 @@ function BindingEditor({
 function Migrations({
   session,
   names,
+  upstreamKeys,
   onClose,
 }: {
   session: SessionRow;
+  upstreamKeys: Map<string, string>;
   names: Map<string, string>;
   onClose: () => void;
 }) {
@@ -183,21 +205,28 @@ function Migrations({
       <div className="space-y-3">
         <ErrorBox>{migrations.error}</ErrorBox>
         {migrations.loading && <Loading />}
-        {rows && rows.length === 0 && <Empty title="此会话暂无跨渠道迁移记录" />}
+        {rows && rows.length === 0 && <Empty title="此会话暂无迁移记录" />}
         {rows && rows.length > 0 && (
           <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)]">
             {rows
               .slice()
               .reverse()
               .map((event) => {
-                const detail = event.detail as { from?: unknown; prefix_opportunity_loss?: unknown } | null;
+                const detail = event.detail as {
+                  from?: unknown;
+                  from_upstream_key_id?: string;
+                  upstream_key_id?: string;
+                  prefix_opportunity_loss?: unknown;
+                } | null;
                 const from = typeof detail?.from === "string" ? names.get(detail.from) ?? detail.from : "原渠道";
                 const to = event.channel_id ? names.get(event.channel_id) ?? event.channel_id : "–";
+                const fromKey = detail?.from_upstream_key_id;
+                const toKey = detail?.upstream_key_id;
                 return (
                   <div key={event.seq} className="p-3.5 space-y-2 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <strong className="text-[var(--text)]">
-                        {from} → {to}
+                        {from}{fromKey && ` · ${upstreamKeys.get(fromKey) ?? fromKey.slice(-8)}`} → {to}{toKey && ` · ${upstreamKeys.get(toKey) ?? toKey.slice(-8)}`}
                       </strong>
                       <PanelLink href={query("/routing", { request_id: event.request_id })}>回放路由</PanelLink>
                     </div>
@@ -238,6 +267,7 @@ export function Sessions() {
     query("/sessions", { channel_id: channelId || undefined, offset, limit: pageSize }),
   );
   const names = new Map((channels.data ?? []).map((c) => [c.id, c.name]));
+  const upstreamKeys = upstreamKeyLabels(channels.data ?? []);
   const channelOptions = (channels.data ?? []).map((c) => ({ value: c.id, label: c.name }));
 
   return (
@@ -281,14 +311,14 @@ export function Sessions() {
         {sessions.loading && !sessions.data ? (
           <Loading />
         ) : (sessions.data ?? []).length === 0 ? (
-          <Empty title="暂无活跃会话" description="当客户端携带会话标识（如 X-Session-Id、prompt_cache_key 等）发起请求时，网关会记录其渠道亲和绑定。" />
+          <Empty title="暂无活跃会话" description="客户端携带 X-Session-Id 或 prompt_cache_key 时，网关会记录绑定的上游密钥。" />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="bg-[var(--surface-muted)]/60 text-[var(--text-muted)]">
                 <tr>
                   <th className="px-4 py-2.5 text-left font-medium">会话摘要 ID</th>
-                  <th className="px-4 py-2.5 text-left font-medium">绑定渠道</th>
+                  <th className="px-4 py-2.5 text-left font-medium">绑定渠道 / 上游密钥</th>
                   <th className="px-4 py-2.5 text-left font-medium">CAS 版本</th>
                   <th className="px-4 py-2.5 text-left font-medium">到期时间</th>
                   <th className="px-4 py-2.5 text-right font-medium">操作</th>
@@ -302,6 +332,11 @@ export function Sessions() {
                     </td>
                     <td className="px-4 py-2.5 font-medium text-[var(--text-secondary)]">
                       {names.get(session.channel_id) ?? session.channel_id}
+                      <div className="text-[var(--text-muted)]">
+                        {session.upstream_key_id
+                          ? upstreamKeys.get(session.upstream_key_id) ?? session.upstream_key_id.slice(-8)
+                          : "主密钥"}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5 tabular-nums text-[var(--text-muted)]">v{session.version}</td>
                     <td className="px-4 py-2.5 whitespace-nowrap text-[var(--text-secondary)]">
@@ -335,12 +370,12 @@ export function Sessions() {
       </Panel>
 
       {selected && (
-        <Migrations key={selected.session_id} session={selected} names={names} onClose={() => setSelected(undefined)} />
+        <Migrations key={selected.session_id} session={selected} names={names} upstreamKeys={upstreamKeys} onClose={() => setSelected(undefined)} />
       )}
 
       {binding && (
         <BindingEditor
-          channelOptions={channelOptions}
+          channels={channels.data ?? []}
           onClose={() => setBinding(false)}
           onSaved={(msg) => {
             setBinding(false);

@@ -1,11 +1,215 @@
 "use client";
 
-import { Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import { BellRing, Download, Globe, Plus, Save, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { useApi, useResource } from "../lib/api";
-import type { ModelPrice, Settings as SettingsValues } from "../lib/types";
-import { Button, Card, Empty, ErrorBox, Field, Input, Loading, Panel, Refresh, Switch, useAction } from "./ui";
+import { adminPath, useApi, useResource } from "../lib/api";
+import { formatDate, query } from "../lib/types";
+import type { AuditEntry, ModelPrice, PriceSuggestion, Settings as SettingsValues } from "../lib/types";
+import {
+  Badge,
+  Button,
+  Card,
+  Empty,
+  ErrorBox,
+  Field,
+  Input,
+  Loading,
+  Modal,
+  NativeSelect,
+  Pagination,
+  Panel,
+  Refresh,
+  Switch,
+  useAction,
+} from "./ui";
+
+const webhookFormats = [
+  { value: "generic", label: "通用 JSON" },
+  { value: "feishu", label: "飞书" },
+  { value: "dingtalk", label: "钉钉" },
+  { value: "wecom", label: "企业微信" },
+  { value: "slack", label: "Slack / Telegram" },
+];
+
+const auditPageSize = 20;
+
+/** Human-readable names for audited admin calls (method + path). */
+function describeAudit(entry: AuditEntry): string {
+  const path = entry.target.replace(/\/[0-9a-f-]{36}/g, "/:id");
+  const names: Record<string, string> = {
+    "POST /login": "登录",
+    "POST /logout": "退出登录",
+    "PUT /password": "修改密码",
+    "POST /channels": "创建渠道",
+    "PUT /channels/:id": "修改渠道",
+    "DELETE /channels/:id": "删除渠道",
+    "PUT /channels/:id/routes": "同步渠道模型映射",
+    "POST /channels/:id/reset": "重置渠道健康状态",
+    "POST /channels/:id/catalog/verify": "校验模型协议转换",
+    "POST /channels/:id/models/refresh": "刷新上游模型目录",
+    "POST /models": "创建模型路由",
+    "PUT /models/:id": "修改模型路由",
+    "DELETE /models/:id": "删除模型路由",
+    "PUT /settings": "修改网关设置",
+    "POST /keys": "签发 API 密钥",
+    "PUT /keys/:id": "修改 API 密钥",
+    "DELETE /keys/:id": "删除 API 密钥",
+    "POST /resource-bindings": "登记资源绑定",
+  };
+  return names[`${entry.method} ${path}`] ?? `${entry.method} ${entry.target}`;
+}
+
+function OpenRouterSync({ existing, onApply, onClose }: {
+  existing: Set<string>;
+  onApply: (prices: Record<string, ModelPrice>) => void;
+  onClose: () => void;
+}) {
+  const result = useResource<{ catalog_size: number; suggestions: PriceSuggestion[] }>("/pricing/openrouter");
+  const matched = (result.data?.suggestions ?? []).filter((item) => item.matched && item.price);
+  const unmatched = (result.data?.suggestions ?? []).filter((item) => !item.matched);
+  const [selected, setSelected] = useState<Set<string>>();
+  // Preselect models that have no price yet; existing entries are only overwritten when ticked.
+  const chosen = selected ?? new Set(matched.filter((item) => !existing.has(item.model)).map((item) => item.model));
+  function toggle(model: string) {
+    const next = new Set(chosen);
+    if (next.has(model)) next.delete(model);
+    else next.add(model);
+    setSelected(next);
+  }
+  return (
+    <Modal
+      title="从 OpenRouter 同步价格"
+      detail="按公开模型名与上游模型 ID 匹配 OpenRouter 公开价格。勾选的条目会写入单价表，保存设置后生效。"
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose}>取消</Button>
+          <Button
+            variant="primary"
+            disabled={!chosen.size}
+            onClick={() => {
+              onApply(Object.fromEntries(matched.filter((item) => chosen.has(item.model)).map((item) => [item.model, item.price!])));
+              onClose();
+            }}
+          >
+            填入 {chosen.size} 个价格
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <ErrorBox>{result.error}</ErrorBox>
+        {result.loading && !result.data && <Loading title="正在获取 OpenRouter 价格目录…" />}
+        {result.data && (
+          <>
+            <p className="text-xs text-[var(--text-muted)]">
+              目录共 {result.data.catalog_size} 个模型，匹配到 {matched.length} 个，未匹配 {unmatched.length} 个。
+            </p>
+            {matched.length > 0 && (
+              <div className="max-h-80 overflow-y-auto rounded-lg border border-[var(--border)]">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-[var(--surface-muted)] text-[var(--text-muted)]">
+                    <tr>
+                      <th className="px-3 py-2 text-left font-medium" />
+                      <th className="px-3 py-2 text-left font-medium">公开模型 → OpenRouter</th>
+                      <th className="px-3 py-2 text-right font-medium">输入 / 输出 / 缓存读（$/1M）</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border)]">
+                    {matched.map((item) => (
+                      <tr key={item.model}>
+                        <td className="px-3 py-2">
+                          <input type="checkbox" aria-label={`同步 ${item.model}`} checked={chosen.has(item.model)} onChange={() => toggle(item.model)} />
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="font-medium mono">{item.model}</div>
+                          <div className="text-[11px] text-[var(--text-muted)] mono">
+                            {item.matched}
+                            {existing.has(item.model) && <Badge tone="warn" className="ml-1.5">将覆盖现有价格</Badge>}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums">
+                          {item.price!.input_per_1m} / {item.price!.output_per_1m} / {item.price!.cached_per_1m}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {unmatched.length > 0 && (
+              <p className="text-[11px] text-[var(--text-muted)]">
+                未匹配：{unmatched.map((item) => item.model).join("、")}。可以手动添加价格。
+              </p>
+            )}
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+function AuditPanel() {
+  const [offset, setOffset] = useState(0);
+  const audit = useResource<AuditEntry[]>(query("/audit", { limit: auditPageSize, offset }));
+  const rows = audit.data ?? [];
+  return (
+    <Panel
+      title="操作审计"
+      detail="记录所有修改配置的管理操作（不含请求内容与密钥）"
+      action={
+        <div className="flex items-center gap-2">
+          <a
+            href={`${adminPath}/config/export`}
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--border)] px-2.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-hover)]"
+          >
+            <Download className="h-3 w-3" /> 导出配置备份
+          </a>
+          <Refresh loading={audit.loading} onClick={audit.refresh} />
+        </div>
+      }
+    >
+      <ErrorBox className="m-4">{audit.error}</ErrorBox>
+      {audit.loading && !audit.data ? (
+        <Loading />
+      ) : rows.length === 0 ? (
+        <Empty title="暂无操作记录" />
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-[var(--surface-muted)]/60 text-[var(--text-muted)]">
+              <tr>
+                <th className="px-4 py-2 text-left font-medium">时间</th>
+                <th className="px-4 py-2 text-left font-medium">操作</th>
+                <th className="px-4 py-2 text-left font-medium">结果</th>
+                <th className="px-4 py-2 text-left font-medium">来源 IP</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)]">
+              {rows.map((entry) => (
+                <tr key={entry.id}>
+                  <td className="px-4 py-2 whitespace-nowrap text-[var(--text-muted)]">{formatDate(entry.at)}</td>
+                  <td className="px-4 py-2">
+                    <div className="font-medium text-[var(--text)]">{describeAudit(entry)}</div>
+                    <div className="mono text-[11px] text-[var(--text-muted)]">{entry.action}</div>
+                  </td>
+                  <td className="px-4 py-2">
+                    <Badge tone={entry.status < 400 ? "good" : "bad"}>HTTP {entry.status}</Badge>
+                  </td>
+                  <td className="px-4 py-2 mono text-[var(--text-secondary)]">{entry.ip ?? "–"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {audit.data && (offset > 0 || rows.length >= auditPageSize) && (
+        <Pagination offset={offset} count={rows.length} limit={auditPageSize} loading={audit.loading} onChange={setOffset} />
+      )}
+    </Panel>
+  );
+}
 
 const presetPrices: Record<string, ModelPrice> = {
   "gpt-4o": { input_per_1m: 2.5, output_per_1m: 10, cached_per_1m: 1.25, cache_write_per_1m: 0 },
@@ -34,8 +238,12 @@ export function Settings() {
     breaker_cooldown_secs: 30,
     quarantine_cooldown_secs: 300,
     probe_interval_secs: 300,
+    alert_webhook_url: "",
+    alert_webhook_format: "generic",
   });
   const [priceRows, setPriceRows] = useState<PriceRow[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const testAction = useAction();
 
   useEffect(() => {
     if (!resource.data) return;
@@ -44,6 +252,8 @@ export function Settings() {
       ...rest,
       failover_on_5xx: rest.failover_on_5xx ?? false,
       quarantine_cooldown_secs: rest.quarantine_cooldown_secs ?? 300,
+      alert_webhook_url: rest.alert_webhook_url ?? "",
+      alert_webhook_format: rest.alert_webhook_format ?? "generic",
     });
     setPriceRows(
       Object.entries(model_prices ?? {}).map(([model, price]) => ({
@@ -242,6 +452,53 @@ export function Settings() {
                 </Field>
               </div>
             </Card>
+            <Card className="p-5 space-y-4 lg:col-span-2">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="flex items-center gap-1.5 text-sm font-semibold text-[var(--text)]">
+                    <BellRing className="h-4 w-4 text-[var(--primary)]" /> 告警通知
+                  </h2>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    渠道被隔离、无法连接、模型熔断或恢复时，以及密钥月度用量达到预算 80% / 100% 时推送到 Webhook。留空即关闭。
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_180px_auto] sm:items-end">
+                <Field label="Webhook 地址" hint="Telegram 可填 https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<ID> 并选择 Slack / Telegram 格式">
+                  <Input
+                    type="url"
+                    placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"
+                    value={form.alert_webhook_url}
+                    onChange={(e) => setForm((p) => ({ ...p, alert_webhook_url: e.target.value }))}
+                  />
+                </Field>
+                <Field label="消息格式">
+                  <NativeSelect
+                    value={form.alert_webhook_format}
+                    options={webhookFormats}
+                    onChange={(value) => setForm((p) => ({ ...p, alert_webhook_format: value as SettingsValues["alert_webhook_format"] }))}
+                  />
+                </Field>
+                <Button
+                  variant="outline"
+                  loading={testAction.busy}
+                  disabled={!form.alert_webhook_url.trim()}
+                  onClick={() =>
+                    void testAction.run(async () => {
+                      const result = await api<{ ok: boolean; error?: string }>("/settings/alert-test", {
+                        method: "POST",
+                        body: { url: form.alert_webhook_url, format: form.alert_webhook_format },
+                      });
+                      if (!result.ok) throw new Error(`测试消息发送失败：${result.error ?? "未知错误"}`);
+                      toast.success("测试消息已发送");
+                    })
+                  }
+                >
+                  发送测试
+                </Button>
+              </div>
+              <ErrorBox>{testAction.error}</ErrorBox>
+            </Card>
           </div>
 
           <Panel
@@ -249,6 +506,9 @@ export function Settings() {
             detail="用于数据看板与时序图表估算费用，支持末尾 * 通配符前缀匹配"
             action={
               <div className="flex items-center gap-2">
+                <Button variant="outline" size="xs" icon={<Globe className="h-3 w-3" />} onClick={() => setSyncing(true)}>
+                  从 OpenRouter 同步
+                </Button>
                 <Button variant="outline" size="xs" icon={<Sparkles className="h-3 w-3" />} onClick={importPresets}>
                   填入预设单价
                 </Button>
@@ -336,6 +596,20 @@ export function Settings() {
             )}
           </Panel>
         </form>
+      )}
+      <AuditPanel />
+      {syncing && (
+        <OpenRouterSync
+          existing={new Set(priceRows.map((row) => row.model.trim()))}
+          onClose={() => setSyncing(false)}
+          onApply={(prices) => {
+            setPriceRows((prev) => {
+              const kept = prev.filter((row) => !(row.model.trim() in prices));
+              return [...kept, ...Object.entries(prices).map(([model, price]) => ({ model, ...price }))];
+            });
+            toast.success(`已填入 ${Object.keys(prices).length} 个价格，点击「保存设置」生效`);
+          }}
+        />
       )}
     </div>
   );

@@ -18,5 +18,6 @@ export default async function Page({ params, searchParams }: PageProps) {
   const modelSeed = typeof search.channel === "string" && typeof search.upstream === "string"
     ? { channel: search.channel, upstream: search.upstream }
     : undefined;
-  return <Console section={selected.slug} requestId={requestId || undefined} modelSeed={modelSeed} />;
+  const create = search.new === "1";
+  return <Console section={selected.slug} requestId={requestId || undefined} modelSeed={modelSeed} create={create} />;
 }

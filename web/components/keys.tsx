@@ -1,10 +1,11 @@
 "use client";
 
 import { Copy, Ellipsis, Eye, KeyRound, Plus, Search, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useApi, useResource } from "../lib/api";
-import { formatDate, formatMs, formatNumber, providerLabels } from "../lib/types";
+import { formatCost, formatDate, formatMs, formatNumber, providerLabels } from "../lib/types";
 import type { AccessKey, Channel, Data, ModelRoute } from "../lib/types";
 import {
   Badge,
@@ -23,10 +24,47 @@ import {
   MultiSelect,
   Notice,
   Panel,
+  ProgressBar,
   Refresh,
   Switch,
+  Textarea,
   useAction,
 } from "./ui";
+
+function toLocalInput(seconds?: number | null): string {
+  if (!seconds) return "";
+  const date = new Date(seconds * 1000);
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 16);
+}
+
+/** Compact summary of a key's limits for the list view. */
+function KeyLimits({ item }: { item: AccessKey }) {
+  const expired = item.expires_at != null && item.expires_at * 1000 <= Date.now();
+  const parts = [];
+  if (item.monthly_budget_usd != null) {
+    const ratio = (item.spent_usd ?? 0) / item.monthly_budget_usd;
+    parts.push(
+      <div key="budget" className="min-w-[120px] space-y-1">
+        <div className="flex justify-between gap-2 text-[11px]">
+          <span className="text-[var(--text-muted)]">本月</span>
+          <span className="tabular-nums">{formatCost(item.spent_usd ?? 0)} / {formatCost(item.monthly_budget_usd)}</span>
+        </div>
+        <ProgressBar value={Math.min(1, ratio) * 100} tone={ratio >= 1 ? "bad" : ratio >= 0.8 ? "warn" : "primary"} />
+      </div>,
+    );
+  }
+  if (item.rpm_limit != null) parts.push(<Badge key="rpm">{item.rpm_limit} RPM</Badge>);
+  if (item.ip_allowlist?.length) parts.push(<Badge key="ip">IP 白名单 {item.ip_allowlist.length} 条</Badge>);
+  if (item.expires_at != null) {
+    parts.push(
+      <Badge key="expiry" tone={expired ? "bad" : "neutral"}>
+        {expired ? "已过期" : `${new Date(item.expires_at * 1000).toLocaleDateString("zh-CN")} 到期`}
+      </Badge>,
+    );
+  }
+  return parts.length ? <div className="flex flex-wrap items-center gap-1.5">{parts}</div> : <span className="text-[var(--text-muted)]">不限</span>;
+}
 
 function KeyEditor({
   item,
@@ -46,6 +84,10 @@ function KeyEditor({
   const [models, setModels] = useState<string[]>(item?.models ?? []);
   const [channelIds, setChannelIds] = useState<string[]>(item?.channel_ids ?? []);
   const [enabled, setEnabled] = useState(item?.enabled ?? true);
+  const [expiresAt, setExpiresAt] = useState(() => toLocalInput(item?.expires_at));
+  const [budget, setBudget] = useState(item?.monthly_budget_usd != null ? String(item.monthly_budget_usd) : "");
+  const [rpm, setRpm] = useState(item?.rpm_limit != null ? String(item.rpm_limit) : "");
+  const [ipRules, setIpRules] = useState((item?.ip_allowlist ?? []).join("\n"));
 
   const modelChoices = [...new Set(routes.data?.map((r) => r.model) ?? [])]
     .sort()
@@ -61,6 +103,17 @@ function KeyEditor({
       action.setError("请输入 API 密钥名称");
       return;
     }
+    const budgetValue = budget.trim() ? Number(budget) : null;
+    if (budgetValue !== null && !(budgetValue > 0)) {
+      action.setError("月度预算必须是大于 0 的金额");
+      return;
+    }
+    const rpmValue = rpm.trim() ? Number(rpm) : null;
+    if (rpmValue !== null && !(Number.isInteger(rpmValue) && rpmValue > 0)) {
+      action.setError("每分钟请求上限必须是正整数");
+      return;
+    }
+    const expiry = expiresAt ? Math.floor(new Date(expiresAt).getTime() / 1000) : null;
     await action.run(async () => {
       const result = await api<AccessKey>(item ? `/keys/${encodeURIComponent(item.id)}` : "/keys", {
         method: item ? "PUT" : "POST",
@@ -69,6 +122,10 @@ function KeyEditor({
           enabled,
           models: [...new Set(models.map((m) => m.trim()).filter(Boolean))],
           channel_ids: channelIds,
+          expires_at: expiry,
+          monthly_budget_usd: budgetValue,
+          rpm_limit: rpmValue,
+          ip_allowlist: ipRules.split(/[\s,]+/).map((rule) => rule.trim()).filter(Boolean),
         },
       });
       if (!result.key) toast.success("API 密钥已保存");
@@ -126,6 +183,29 @@ function KeyEditor({
           />
         </Field>
 
+        <div className="space-y-3 rounded-xl border border-[var(--border)] p-4">
+          <div className="text-xs font-semibold text-[var(--text)]">用量限制（留空表示不限制）</div>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="月度预算（USD）" hint="按自然月（UTC）累计已记录的请求费用，超出后返回 429">
+              <Input inputMode="decimal" placeholder="不限" value={budget} onChange={(e) => setBudget(e.target.value)} disabled={action.busy} />
+            </Field>
+            <Field label="每分钟请求上限" hint="每个网关实例分别计数">
+              <Input inputMode="numeric" placeholder="不限" value={rpm} onChange={(e) => setRpm(e.target.value)} disabled={action.busy} />
+            </Field>
+          </div>
+          <Field label="过期时间" hint="到期后该密钥的请求返回 401">
+            <Input type="datetime-local" value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} disabled={action.busy} />
+          </Field>
+          <Field label="IP 白名单" hint="每行一个 IP 或 CIDR，如 10.0.0.0/8。网关在反向代理之后时需设置 RELAY_TRUST_PROXY_HEADERS=1。">
+            <Textarea rows={3} className="mono text-xs" placeholder="不限" value={ipRules} onChange={(e) => setIpRules(e.target.value)} disabled={action.busy} />
+          </Field>
+          {item?.monthly_budget_usd != null && (
+            <p className="text-[11px] text-[var(--text-muted)]">
+              本月已用 {formatCost(item.spent_usd ?? 0)} / {formatCost(item.monthly_budget_usd)}
+            </p>
+          )}
+        </div>
+
         <div className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 px-4 py-3">
           <div>
             <div className="text-xs font-medium text-[var(--text)]">启用此密钥</div>
@@ -143,11 +223,13 @@ function KeyEditor({
 function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void }) {
   const action = useAction();
   const [copied, setCopied] = useState(false);
+  // The embedded console and the /v1 API share one listener, so the console origin is the API origin.
+  const baseUrl = typeof window === "undefined" ? "/v1" : `${window.location.origin}/v1`;
 
   return (
     <Modal
       title="API 密钥已签发"
-      detail="请立即复制保存，处于安全考虑网关仅显示这一次完整密钥。"
+      detail="请立即复制保存，出于安全考虑网关仅显示这一次完整密钥。"
       onClose={onClose}
       closeOnBackdrop={false}
       footer={
@@ -183,6 +265,13 @@ function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void
         />
         <ErrorBox>{action.error}</ErrorBox>
         {copied && <Notice>密钥已复制到剪贴板。</Notice>}
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium text-[var(--text-secondary)]">在客户端中使用</p>
+          <pre className="mono overflow-x-auto whitespace-pre rounded-lg bg-[var(--surface-muted)] p-3 text-[11px] leading-relaxed text-[var(--text)]">
+            {`OPENAI_BASE_URL=${baseUrl}\nOPENAI_API_KEY=${secret}\n\ncurl ${baseUrl}/models \\\n  -H "Authorization: Bearer ${secret}"`}
+          </pre>
+          <p className="text-[11px] text-[var(--text-muted)]">Base URL 按当前访问地址推断；如果网关通过其他域名或端口对外提供服务，请替换为实际地址。</p>
+        </div>
       </div>
     </Modal>
   );
@@ -239,12 +328,18 @@ function KeyUsage({ item, onClose }: { item: AccessKey; onClose: () => void }) {
   );
 }
 
-export function Keys() {
+export function Keys({ create = false }: { create?: boolean }) {
   const api = useApi();
+  const router = useRouter();
   const keys = useResource<AccessKey[]>("/keys");
   const channels = useResource<Channel[]>("/channels");
 
-  const [dialog, setDialog] = useState<{ kind: "create" } | { kind: "edit" | "usage" | "delete"; item: AccessKey }>();
+  const [dialog, setDialog] = useState<{ kind: "create" } | { kind: "edit" | "usage" | "delete"; item: AccessKey } | undefined>(
+    () => (create ? { kind: "create" } : undefined),
+  );
+  useEffect(() => {
+    if (create) router.replace("/keys");
+  }, [create, router]);
   const [secret, setSecret] = useState("");
   const [search, setSearch] = useState("");
 
@@ -298,6 +393,7 @@ export function Keys() {
                   <th className="px-4 py-2.5 text-left font-medium">名称 / ID</th>
                   <th className="px-4 py-2.5 text-left font-medium">可访问模型</th>
                   <th className="px-4 py-2.5 text-left font-medium">渠道范围</th>
+                  <th className="px-4 py-2.5 text-left font-medium">限制</th>
                   <th className="px-4 py-2.5 text-left font-medium">创建时间</th>
                   <th className="px-4 py-2.5 text-left font-medium">状态</th>
                   <th className="px-4 py-2.5 text-right font-medium">操作</th>
@@ -336,6 +432,9 @@ export function Keys() {
                       ) : (
                         <span className="text-[var(--text-muted)]">全部渠道</span>
                       )}
+                    </td>
+                    <td className="px-4 py-3">
+                      <KeyLimits item={item} />
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap text-[var(--text-secondary)]">
                       {formatDate(item.created_at)}

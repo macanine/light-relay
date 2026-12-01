@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquareText,
   Moon,
   Radio,
   Route,
@@ -21,12 +22,13 @@ import {
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Toaster, toast } from "sonner";
-import { admin, ApiContext, ApiError, errorMessage, useApi } from "../lib/api";
+import { admin, ApiContext, ApiError, CsrfContext, errorMessage, useApi } from "../lib/api";
 import { sections } from "../lib/types";
 import type { Section, Session } from "../lib/types";
 import { Channels } from "./channels";
 import { Dashboard } from "./dashboard";
 import { Keys } from "./keys";
+import { Playground } from "./playground";
 import { Logs } from "./logs";
 import { Models } from "./models";
 import type { ModelSeed } from "./models";
@@ -43,15 +45,18 @@ const icons: Record<Section, typeof LayoutDashboard> = {
   sessions: Activity,
   logs: ScrollText,
   keys: KeyRound,
+  playground: MessageSquareText,
   settings: Settings2,
 };
 
 const navigationGroups = [
   { label: "监控与观测", pages: ["dashboard", "routing", "logs", "sessions"] as const },
   { label: "网关配置", pages: ["channels", "models", "keys", "settings"] as const },
+  { label: "工具", pages: ["playground"] as const },
 ];
 
-type Screen = { section: Section; requestId?: string; modelSeed?: ModelSeed };
+// `create` opens the section's "new item" form directly (used by the dashboard setup guide).
+type Screen = { section: Section; requestId?: string; modelSeed?: ModelSeed; create?: boolean };
 type ThemeControl = { dark: boolean; toggleTheme: () => void };
 
 function Brand() {
@@ -304,6 +309,7 @@ function Shell({
   section,
   requestId,
   modelSeed,
+  create,
   onSignOut,
   session,
   onSession,
@@ -405,7 +411,7 @@ function Shell({
           </div>
           {action.error && <ErrorBox className="mb-4">{action.error}</ErrorBox>}
           {section === "dashboard" && <Dashboard />}
-          {section === "channels" && <Channels />}
+          {section === "channels" && <Channels create={create} />}
           {section === "models" && (
             <Models key={modelSeed ? `${modelSeed.channel}:${modelSeed.upstream}` : "models"} seed={modelSeed} />
           )}
@@ -413,7 +419,8 @@ function Shell({
           {section === "sessions" && <Sessions />}
           {section === "logs" && <Logs key={requestId ?? "logs"} requestId={requestId} />}
           {section === "settings" && <Settings />}
-          {section === "keys" && <Keys />}
+          {section === "keys" && <Keys create={create} />}
+          {section === "playground" && <Playground />}
         </main>
       </div>
 
@@ -540,6 +547,7 @@ export function Console(screen: Screen) {
           }}
         />
       ) : (
+        <CsrfContext.Provider value={csrf}>
         <ApiContext.Provider value={authenticatedRequest}>
           <Shell
             {...screen}
@@ -549,6 +557,7 @@ export function Console(screen: Screen) {
             appearance={appearance}
           />
         </ApiContext.Provider>
+        </CsrfContext.Provider>
       )}
     </>
   );
