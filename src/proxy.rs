@@ -386,6 +386,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         }
     };
     let routed = Instant::now();
+    audit.detail["request_body_ms"] = json!(ms(routed.duration_since(started)));
     let body = match protocol::parse_request(&raw) {
         Ok(value) => value,
         Err(_) => {
@@ -702,6 +703,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
         let (outbound, length) = protocol::request_parts(&raw, &model, &upstream_model);
         let mut request = client
             .post(endpoint)
+            .timeout(Duration::from_millis(channel.timeout_ms))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::CONTENT_LENGTH, length)
@@ -1147,7 +1149,8 @@ fn relay_stream(
         let mut terminal = None;
         let mut error_seen = false;
         let mut terminal_at = None;
-        let mut first_model = false;
+        let mut first_model = None;
+        let mut first_text = false;
         let mut first_body = false;
         let mut first_event = false;
         let upstream_model = routing::upstream_model(&flow.route,&flow.model).into_owned();
@@ -1161,7 +1164,7 @@ fn relay_stream(
                 _ => {failure = Some("upstream_stream_interrupted"); break;}
             };
             if !first_body { first_body = true; flow.audit.detail["upstream_first_byte_ms"] = json!(ms(flow.routed.elapsed())); }
-            if frames.push(&part).is_err() { failure = Some("upstream_frame_limit"); break; }
+            if frames.push(part).is_err() { failure = Some("upstream_frame_limit"); break; }
             while let Some(raw) = frames.next() {
                 let frame = Frame::parse(&raw);
                 if let Some(payload) = &frame.payload {
@@ -1186,9 +1189,14 @@ fn relay_stream(
                     if let Some(usage) = provider::usage(flow.channel.provider,flow.api,payload) {
                         flow.audit.detail["usage"] = usage;
                     }
-                    if !first_model && protocol::effective_data(flow.api,payload) {
-                        first_model = true;
-                        flow.audit.detail["ttft_ms"] = json!(ms(flow.routed.elapsed()));
+                    if first_model.is_none() && protocol::effective_data(flow.api,payload) {
+                        let now = Instant::now();
+                        first_model = Some(now.duration_since(flow.upstream_started));
+                        flow.audit.detail["ttft_ms"] = json!(ms(now.duration_since(flow.routed)));
+                    }
+                    if !first_text && protocol::visible_text(flow.api, payload) {
+                        first_text = true;
+                        flow.audit.detail["first_text_ms"] = json!(ms(flow.routed.elapsed()));
                     }
                 }
                 if flow.api == Api::Chat && frame.done { terminal = Some(if error_seen {"failed"} else {"success"}); }
@@ -1197,7 +1205,12 @@ fn relay_stream(
                 if let Some(outcome) = terminal.filter(|_|terminal_at.is_none()) {
                     terminal_at = Some(Instant::now());
                     flow.audit.set(status,outcome,(outcome=="failed").then_some("upstream_generation_failed"));
-                    flow.app.runtime.feedback_permit(&flow.channel,&permit,if outcome=="failed" {Outcome::Failure} else {Outcome::Success},flow.upstream_started.elapsed(),&flow.settings);
+                    let (feedback, latency) = if outcome == "failed" {
+                        (Outcome::Failure, flow.upstream_started.elapsed())
+                    } else {
+                        (Outcome::Success, first_model.unwrap_or_else(|| flow.upstream_started.elapsed()))
+                    };
+                    flow.app.runtime.feedback_permit(&flow.channel, &permit, feedback, latency, &flow.settings);
                     if outcome != "failed" {
                         remember(&flow.app,&flow.audit.id,&flow.channel,&flow.settings,&flow.prefix,flow.session_digest.as_deref(),flow.preferred.as_ref(),flow.preserve_affinity).await;
                     }

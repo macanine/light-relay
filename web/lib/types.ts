@@ -125,6 +125,9 @@ export interface RequestLog {
   outcome: string;
   elapsed_ms?: number;
   ttft_ms?: number;
+  first_text_ms?: number;
+  request_body_ms?: number;
+  upstream_headers_ms?: number;
   usage?: Data;
   attempts?: Data[];
   affinity?: boolean;
@@ -280,7 +283,8 @@ export function formatShortTime(ts: number, bucketSecs: number): string {
   if (bucketSecs >= 3600) {
     return `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:00`;
   }
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return bucketSecs < 60 ? `${time}:${String(d.getSeconds()).padStart(2, "0")}` : time;
 }
 
 export const number = new Intl.NumberFormat("zh-CN");

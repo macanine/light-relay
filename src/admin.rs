@@ -1479,7 +1479,7 @@ async fn stats_timeseries(
     let bucket_secs = if let Some(raw) = filters.get("bucket") {
         raw.parse::<i64>()
             .ok()
-            .filter(|b| (60..=86400 * 7).contains(b))
+            .filter(|b| (5..=86400 * 7).contains(b))
             .ok_or_else(|| bad("时间粒度无效"))?
     } else {
         let now_ts = now();
@@ -1491,8 +1491,14 @@ async fn stats_timeseries(
             .get("to")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(now_ts);
-        let span = (to_ts - from_ts).max(0);
-        if span <= 7200 {
+        let span = to_ts.saturating_sub(from_ts);
+        if span <= 60 {
+            5
+        } else if span <= 300 {
+            15
+        } else if span <= 600 {
+            30
+        } else if span <= 7200 {
             60
         } else if span <= 172_800 {
             3600

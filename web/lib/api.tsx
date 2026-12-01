@@ -51,26 +51,26 @@ export interface Resource<T> {
   refresh: () => void;
 }
 
-export function useResource<T>(path: string | null): Resource<T> {
+export function useResource<T>(path: string | null, scope: string | number | null = path): Resource<T> {
   const api = useApi();
   const [revision, setRevision] = useState(0);
-  const [result, setResult] = useState<{ path: string; revision: number; data?: T; error?: string }>();
+  const [result, setResult] = useState<{ path: string; scope: typeof scope; revision: number; data?: T; error?: string }>();
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
   useEffect(() => {
     if (!path) return;
     const controller = new AbortController();
     api<T>(path, { signal: controller.signal }).then(
-      (data) => { if (!controller.signal.aborted) setResult({ path, revision, data }); },
+      (data) => { if (!controller.signal.aborted) setResult({ path, scope, revision, data }); },
       (error: unknown) => { if (!controller.signal.aborted) setResult((previous) => ({
-        path, revision, error: errorMessage(error), data: previous?.path === path ? previous.data : undefined,
+        path, scope, revision, error: errorMessage(error), data: previous?.scope === scope ? previous.data : undefined,
       })); },
     );
     return () => controller.abort();
-  }, [api, path, revision]);
+  }, [api, path, scope, revision]);
   return {
-    data: result?.path === path ? result?.data : undefined,
+    data: path && result?.scope === scope ? result.data : undefined,
     error: result?.path === path ? result?.error : undefined,
-    loading: Boolean(path) && (result?.path !== path || result.revision !== revision),
+    loading: Boolean(path) && (result?.path !== path || result.scope !== scope || result.revision !== revision),
     refresh,
   };
 }

@@ -17,8 +17,8 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, TextareaHTMLAttributes } from "react";
+import { cloneElement, isValidElement, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { ButtonHTMLAttributes, ComponentPropsWithRef, ReactElement, ReactNode, TextareaHTMLAttributes } from "react";
 import { twMerge } from "tailwind-merge";
 import { errorMessage } from "../lib/api";
 import { formatCooldown, outcomeLabel } from "../lib/types";
@@ -355,7 +355,7 @@ export function Input({
   className,
   icon,
   ...props
-}: InputHTMLAttributes<HTMLInputElement> & { icon?: ReactNode }) {
+}: ComponentPropsWithRef<"input"> & { icon?: ReactNode }) {
   return (
     <div className="relative flex items-center w-full">
       {icon && <span className="pointer-events-none absolute left-3 text-[var(--text-muted)] flex items-center">{icon}</span>}
@@ -392,6 +392,7 @@ export function NativeSelect({
   disabled,
   id,
   "aria-label": ariaLabel,
+  "aria-describedby": ariaDescribedBy,
 }: {
   className?: string;
   value?: string;
@@ -401,12 +402,15 @@ export function NativeSelect({
   disabled?: boolean;
   id?: string;
   "aria-label"?: string;
+  "aria-describedby"?: string;
 }) {
+  const missing = Boolean(value && !options.some((option) => option.value === value));
   return (
     <div className="relative w-full">
       <select
         id={id}
         aria-label={ariaLabel}
+        aria-describedby={ariaDescribedBy}
         disabled={disabled}
         value={value ?? ""}
         onChange={(e) => onChange(e.target.value)}
@@ -416,7 +420,8 @@ export function NativeSelect({
           className,
         )}
       >
-        {placeholder && <option value="">{placeholder}</option>}
+        {(placeholder || !value) && <option value="" disabled={!placeholder}>{placeholder ?? "请选择"}</option>}
+        {missing && <option value={value} disabled>{value}（不可用）</option>}
         {options.map((opt) => (
           <option key={opt.value} value={opt.value}>
             {opt.label}
@@ -435,6 +440,8 @@ export function MultiSelect({
   placeholder = "选择或输入…",
   allowCustom = false,
   disabled = false,
+  id,
+  "aria-describedby": ariaDescribedBy,
 }: {
   value: string[];
   onChange: (next: string[]) => void;
@@ -442,152 +449,143 @@ export function MultiSelect({
   placeholder?: string;
   allowCustom?: boolean;
   disabled?: boolean;
+  id?: string;
+  "aria-describedby"?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const containerRef = useRef<HTMLDivElement>(null);
+  const panelId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const labelMap = useMemo(() => new Map(options.map((option) => [option.value, option.label])), [options]);
+  const term = search.trim();
+  const normalized = term.toLowerCase();
+  const filtered = options.filter((option) => option.label.toLowerCase().includes(normalized) || option.value.toLowerCase().includes(normalized));
+  const canAdd = allowCustom && term.length > 0 && !value.includes(term) && !labelMap.has(term);
 
-  useEffect(() => {
-    if (!open) return;
-    function onDown(e: MouseEvent) {
-      if (!containerRef.current?.contains(e.target as Node)) setOpen(false);
-    }
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
-
-  const labelMap = useMemo(() => new Map(options.map((o) => [o.value, o.label])), [options]);
-  const term = search.trim().toLowerCase();
-  const filtered = options.filter(
-    (o) => o.label.toLowerCase().includes(term) || o.value.toLowerCase().includes(term),
-  );
-  const canAddCustom =
-    allowCustom &&
-    search.trim().length > 0 &&
-    !value.includes(search.trim()) &&
-    !options.some((o) => o.value === search.trim());
+  function close() {
+    setOpen(false);
+    setSearch("");
+  }
 
   function toggle(item: string) {
-    if (value.includes(item)) onChange(value.filter((v) => v !== item));
-    else onChange([...value, item]);
+    onChange(value.includes(item) ? value.filter((selected) => selected !== item) : [...value, item]);
+  }
+
+  function addCustom() {
+    onChange([...value, term]);
+    setSearch("");
+    searchInput.current?.focus();
   }
 
   return (
-    <div ref={containerRef} className="relative w-full">
-      <div
-        role="button"
-        tabIndex={disabled ? -1 : 0}
-        onClick={() => {
-          if (!disabled) setOpen((v) => !v);
-        }}
-        onKeyDown={(e) => {
-          if (!disabled && (e.key === "Enter" || e.key === " ")) {
-            e.preventDefault();
-            setOpen((v) => !v);
-          }
-        }}
-        className={cn(
-          "min-h-9 w-full flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm cursor-pointer transition-colors",
-          open && "border-[var(--primary)] ring-2 ring-[var(--primary-soft)]",
-          disabled && "opacity-50 cursor-not-allowed",
-        )}
-      >
-        <div className="flex flex-wrap items-center gap-1 flex-1 min-w-0">
-          {value.length === 0 ? (
-            <span className="text-[var(--text-muted)]/75 px-0.5">{placeholder}</span>
-          ) : (
-            value.map((item) => (
-              <span
-                key={item}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-muted)] border border-[var(--border)] px-1.5 py-0.5 text-xs font-medium text-[var(--text)]"
-              >
-                <span className="truncate max-w-[180px]">{labelMap.get(item) ?? item}</span>
-                {!disabled && (
-                  <button
-                    type="button"
-                    aria-label={`移除 ${item}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggle(item);
-                    }}
-                    className="text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
+    <div
+      className="space-y-1.5"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) close();
+      }}
+      onKeyDown={(event) => {
+        if (!open || disabled) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+          trigger.current?.focus();
+        }
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          const choices = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-choice]"));
+          if (!choices.length) return;
+          event.preventDefault();
+          const index = choices.indexOf(document.activeElement as HTMLButtonElement);
+          const next = event.key === "ArrowDown" ? index + 1 : index - 1;
+          (next < 0 ? searchInput.current : choices[Math.min(next, choices.length - 1)])?.focus();
+        }
+      }}
+    >
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+        <button
+          ref={trigger}
+          id={id}
+          type="button"
+          aria-expanded={open && !disabled}
+          aria-controls={open && !disabled ? panelId : undefined}
+          aria-describedby={ariaDescribedBy}
+          disabled={disabled}
+          onClick={() => open ? close() : setOpen(true)}
+          className="flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-3 text-left text-sm text-[var(--text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--primary)] disabled:opacity-50"
+        >
+          <span>{value.length ? `已选 ${value.length} 项` : placeholder}</span>
+          <ChevronsUpDown aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+        </button>
+        {value.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 px-2.5 pb-2.5">
+            {value.map((item) => (
+              <span key={item} className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] py-0.5 pl-2 pr-0.5 text-xs">
+                <span className="truncate">{labelMap.get(item) ?? item}</span>
+                <button
+                  type="button"
+                  aria-label={`移除 ${labelMap.get(item) ?? item}`}
+                  disabled={disabled}
+                  onClick={() => { trigger.current?.focus(); toggle(item); }}
+                  className="grid size-7 shrink-0 cursor-pointer place-items-center rounded text-[var(--text-muted)] hover:text-[var(--danger)] focus-visible:outline-2 focus-visible:outline-[var(--primary)] disabled:opacity-50"
+                >
+                  <X aria-hidden="true" className="size-3.5" />
+                </button>
               </span>
-            ))
-          )}
-        </div>
-        <ChevronsUpDown className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
+            ))}
+          </div>
+        )}
       </div>
 
-      {open && (
-        <div className="absolute z-50 mt-1.5 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-md)]">
-          <div className="relative mb-1.5">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-            <input
-              autoFocus
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && canAddCustom) {
-                  e.preventDefault();
-                  onChange([...value, search.trim()]);
-                  setSearch("");
-                }
-              }}
-              placeholder={allowCustom ? "搜索或输入自定义值后回车…" : "搜索…"}
-              className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--surface-muted)] pl-8 pr-2 text-xs text-[var(--text)] focus:border-[var(--primary)] focus:outline-none"
-            />
-          </div>
-          <div className="max-h-52 overflow-y-auto space-y-0.5">
-            {canAddCustom && (
-              <button
-                type="button"
-                onClick={() => {
-                  onChange([...value, search.trim()]);
-                  setSearch("");
-                }}
-                className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs text-[var(--primary)] hover:bg-[var(--primary-soft)] cursor-pointer"
-              >
-                <span>添加 “{search.trim()}”</span>
-                <span className="text-[11px]">回车</span>
+      {open && !disabled && (
+        <div id={panelId} className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2">
+          <Input
+            ref={searchInput}
+            autoFocus
+            aria-label="搜索选项"
+            icon={<Search aria-hidden="true" className="size-3.5" />}
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              const exact = filtered.find((option) => option.value === term);
+              if (exact) toggle(exact.value);
+              else if (canAdd) addCustom();
+              else if (filtered.length === 1) toggle(filtered[0].value);
+            }}
+            placeholder={allowCustom ? "搜索或输入自定义值后回车…" : "搜索…"}
+          />
+          <div className="max-h-48 space-y-0.5 overflow-y-auto overscroll-contain">
+            {canAdd && (
+              <button type="button" data-choice onClick={addCustom} className="flex min-h-9 w-full cursor-pointer items-center rounded-md px-2.5 text-left text-xs text-[var(--primary)] hover:bg-[var(--primary-soft)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--primary)]">
+                添加「{term}」
               </button>
             )}
-            {filtered.length === 0 && !canAddCustom ? (
-              <div className="py-4 text-center text-xs text-[var(--text-muted)]">无匹配项</div>
-            ) : (
-              filtered.map((opt) => {
-                const selected = value.includes(opt.value);
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => toggle(opt.value)}
-                    className={cn(
-                      "flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs text-left cursor-pointer transition-colors",
-                      selected
-                        ? "bg-[var(--primary-soft)] text-[var(--primary)] font-medium"
-                        : "text-[var(--text)] hover:bg-[var(--surface-muted)]",
-                    )}
-                  >
-                    <span className="truncate">{opt.label}</span>
-                    {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
-                  </button>
-                );
-              })
-            )}
+            {filtered.map((option) => {
+              const selected = value.includes(option.value);
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  data-choice
+                  aria-pressed={selected}
+                  onClick={() => toggle(option.value)}
+                  className={cn(
+                    "flex min-h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 text-left text-xs focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--primary)]",
+                    selected ? "bg-[var(--primary-soft)] font-medium text-[var(--primary)]" : "hover:bg-[var(--surface-muted)]",
+                  )}
+                >
+                  <span className="min-w-0 break-words">{option.label}</span>
+                  {selected && <Check aria-hidden="true" className="size-3.5 shrink-0" />}
+                </button>
+              );
+            })}
+            {!filtered.length && !canAdd && <p className="py-3 text-center text-xs text-[var(--text-muted)]">无匹配项</p>}
           </div>
           {value.length > 0 && (
-            <div className="mt-1 border-t border-[var(--border)] pt-1 flex justify-end">
-              <button
-                type="button"
-                onClick={() => onChange([])}
-                className="px-2 py-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-              >
-                清空已选 ({value.length})
-              </button>
+            <div className="flex justify-end border-t border-[var(--border)] pt-1">
+              <Button variant="ghost" size="xs" onClick={() => { searchInput.current?.focus(); onChange([]); }}>清空已选</Button>
             </div>
           )}
         </div>
@@ -722,14 +720,22 @@ export function Field({
   className?: string;
 }) {
   const id = useId();
+  const hintId = `${id}-hint`;
+  const control = isValidElement<{ id?: string; "aria-describedby"?: string }>(children) &&
+    (children.type === Input || children.type === Textarea || children.type === NativeSelect || children.type === MultiSelect || children.type === Switch)
+    ? children : null;
   return (
     <div className={cn("space-y-1.5", className)}>
-      <label htmlFor={id} className="block text-xs font-medium text-[var(--text-secondary)]">
-        {label}
-        {required && <span className="ml-0.5 text-[var(--danger)]">*</span>}
-      </label>
-      <div>{children}</div>
-      {hint && <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">{hint}</p>}
+      {control ? (
+        <label htmlFor={control.props.id ?? id} className="block text-xs font-medium text-[var(--text-secondary)]">
+          {label}{required && <span aria-hidden="true" className="ml-0.5 text-[var(--danger)]">*</span>}
+        </label>
+      ) : <span className="block text-xs font-medium text-[var(--text-secondary)]">{label}{required && " *"}</span>}
+      <div>{control ? cloneElement(control, {
+        id: control.props.id ?? id,
+        "aria-describedby": [control.props["aria-describedby"], hint && control.type !== Switch ? hintId : null].filter(Boolean).join(" ") || undefined,
+      }) : children}</div>
+      {hint && <p id={hintId} className="text-[11px] text-[var(--text-muted)] leading-relaxed">{hint}</p>}
     </div>
   );
 }
@@ -883,48 +889,72 @@ export function DropdownMenu({
   trigger,
   items,
 }: {
-  trigger: ReactNode;
+  trigger: ReactElement<ButtonProps>;
   items: { key: string; label: string; icon?: ReactNode; danger?: boolean; disabled?: boolean; onClick: () => void }[];
 }) {
+  const menuId = useId();
+  const anchor = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
-    function onDown(e: MouseEvent) {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    function dismiss(event: Event) {
+      const panel = menu.current;
+      if (panel?.matches(":popover-open") && !(event.target instanceof Node && panel.contains(event.target))) {
+        panel.hidePopover();
+      }
     }
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("scroll", dismiss, true);
+    return () => {
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("scroll", dismiss, true);
+    };
   }, [open]);
 
   return (
-    <div ref={ref} className="relative inline-block">
-      <div onClick={() => setOpen((v) => !v)}>{trigger}</div>
-      {open && (
-        <div className="absolute right-0 z-40 mt-1 min-w-[160px] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-md)]">
-          {items.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              disabled={item.disabled}
-              onClick={() => {
-                setOpen(false);
-                item.onClick();
-              }}
-              className={cn(
-                "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40",
-                item.danger
-                  ? "text-[var(--danger)] hover:bg-[var(--danger-soft)]"
-                  : "text-[var(--text)] hover:bg-[var(--surface-muted)]",
-              )}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </div>
-      )}
+    <div ref={anchor} className="inline-block">
+      {cloneElement(trigger, { popoverTarget: menuId })}
+      <div
+        id={menuId}
+        ref={menu}
+        popover="auto"
+        onToggle={(event) => {
+          const visible = event.newState === "open";
+          setOpen(visible);
+          if (visible) event.currentTarget.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
+        }}
+        onBeforeToggle={(event) => {
+          const box = anchor.current?.getBoundingClientRect();
+          if (event.newState !== "open" || !box) return;
+          const below = window.innerHeight - box.bottom - 12;
+          const above = box.top - 12;
+          const opensAbove = below < Math.min(items.length * 36 + 8, 200) && above > below;
+          Object.assign(event.currentTarget.style, {
+            top: opensAbove ? "auto" : `${box.bottom + 4}px`,
+            bottom: opensAbove ? `${window.innerHeight - box.top + 4}px` : "auto",
+            right: `${Math.max(8, Math.min(window.innerWidth - box.right, window.innerWidth - 184))}px`,
+            maxHeight: `${Math.max(48, opensAbove ? above : below)}px`,
+          });
+        }}
+        className="fixed inset-auto m-0 min-w-44 max-w-[calc(100vw-1rem)] overflow-y-auto whitespace-normal rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 text-left shadow-[var(--shadow-md)]"
+      >
+        {items.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            disabled={item.disabled}
+            onClick={() => { menu.current?.hidePopover(); item.onClick(); }}
+            className={cn(
+              "flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--primary)] disabled:opacity-40",
+              item.danger ? "text-[var(--danger)] hover:bg-[var(--danger-soft)]" : "text-[var(--text)] hover:bg-[var(--surface-muted)]",
+            )}
+          >
+            {item.icon}<span>{item.label}</span>
+          </button>
+        ))}
+      </div>
     </div>
   );
 }

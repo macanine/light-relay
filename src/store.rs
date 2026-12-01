@@ -529,7 +529,7 @@ impl Store {
         filters: &Filters,
         bucket_secs: i64,
     ) -> Result<Vec<(i64, Option<String>, Value)>> {
-        let bucket = bucket_secs.max(60);
+        let bucket = bucket_secs.max(5);
         let mut query = QueryBuilder::new("SELECT ((at / ");
         query.push_bind(bucket);
         query.push(") * ");

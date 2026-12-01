@@ -13,7 +13,7 @@ import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useApi, useResource } from "../lib/api";
-import { apiLabels, catalogModels, providerLabels } from "../lib/types";
+import { apiLabels, catalogModels, percentFormat, providerLabels } from "../lib/types";
 import type { Api, Channel, Health, ModelRoute } from "../lib/types";
 import {
   Badge,
@@ -31,7 +31,6 @@ import {
   NativeSelect,
   Panel,
   PanelLink,
-  ProgressBar,
   Refresh,
   Segmented,
   Switch,
@@ -41,9 +40,83 @@ import {
 
 export type ModelSeed = { channel: string; upstream: string };
 
+const routeApis: Api[] = ["chat", "responses"];
+const shareColors = ["var(--primary)", "var(--success)", "var(--warning)", "var(--text-secondary)"];
+
+function RouteShares({ routes, channels, editedId }: {
+  routes: ModelRoute[];
+  channels: Map<string, Channel>;
+  editedId?: string;
+}) {
+  const configured = routes.flatMap((route) => {
+    const channel = channels.get(route.channel_id);
+    if (!route.enabled || !channel?.enabled || channel.max_concurrency <= 0) return [];
+    const weight = route.weight ?? channel.weight;
+    if (weight <= 0) return [];
+    return [{ route, channel, weight, priority: route.priority ?? channel.priority }];
+  });
+
+  return (
+    <section aria-label="路由权重分布" className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3.5 sm:p-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h4 className="text-sm font-semibold">{editedId ? "权重预览" : "路由权重分布"}</h4>
+        <p className="text-xs text-[var(--text-muted)]">同优先级按权重分配，实际流量受亲和、健康和并发影响。</p>
+      </div>
+      {!configured.length && <p className="text-xs text-[var(--text-muted)]">当前没有参与分流的路由。</p>}
+      {routeApis.map((api) => {
+        const byPriority = new Map<number, typeof configured>();
+        for (const entry of configured) {
+          if (!entry.route.apis.includes(api)) continue;
+          const tier = byPriority.get(entry.priority);
+          if (tier) tier.push(entry);
+          else byPriority.set(entry.priority, [entry]);
+        }
+        if (!byPriority.size) return null;
+        return (
+          <div key={api} className="space-y-2">
+            <h5 className="text-xs font-semibold text-[var(--text-secondary)]">{apiLabels[api]}</h5>
+            {[...byPriority.entries()].sort(([a], [b]) => b - a).map(([priority, entries], tierIndex) => {
+              const total = entries.reduce((sum, entry) => sum + entry.weight, 0);
+              return (
+                <div key={priority} className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                  <div className="flex items-center gap-2 text-xs">
+                    <Badge tone={tierIndex === 0 ? "primary" : "neutral"}>{tierIndex === 0 ? "主用" : "备用"}</Badge>
+                    <span className="text-[var(--text-muted)]">优先级 {priority}</span>
+                  </div>
+                  <div aria-hidden="true" className="flex h-2.5 w-full gap-px overflow-hidden rounded-full bg-[var(--surface-muted)]">
+                    {entries.map(({ route, weight }, index) => (
+                      <span key={route.id} style={{ flexGrow: weight, flexBasis: 0, backgroundColor: shareColors[index % shareColors.length] }} />
+                    ))}
+                  </div>
+                  <ul className="grid gap-1.5 text-xs sm:grid-cols-2">
+                    {entries.map(({ route, channel, weight }, index) => (
+                      <li key={route.id} className={cn("flex min-w-0 items-center justify-between gap-2 rounded-md px-1.5 py-1", route.id === editedId && "bg-[var(--primary-soft)]")}>
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: shareColors[index % shareColors.length] }} />
+                          <span className="min-w-0 break-words">{channel.name}<span className="text-[var(--text-muted)]"> · {route.upstream_model}</span></span>
+                        </span>
+                        <span className="shrink-0 tabular-nums">
+                          <span className="mr-2 text-[var(--text-muted)]">权重 {weight}</span>
+                          <strong>{percentFormat.format(weight / total)}</strong>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
 function RouteEditor({
   route,
   channels,
+  channelMap,
+  routes,
   seed,
   defaultPublicModel,
   onClose,
@@ -51,6 +124,8 @@ function RouteEditor({
 }: {
   route?: ModelRoute;
   channels: Channel[];
+  channelMap: Map<string, Channel>;
+  routes: ModelRoute[];
   seed?: ModelSeed;
   defaultPublicModel?: string;
   onClose: () => void;
@@ -67,32 +142,47 @@ function RouteEditor({
 
   const [model, setModel] = useState(route?.model ?? defaultPublicModel ?? seed?.upstream ?? "");
   const [channelId, setChannelId] = useState(initialChannel);
-  const [upstreamModel, setUpstreamModel] = useState(route?.upstream_model ?? seed?.upstream ?? "");
+  const [upstreamModel, setUpstreamModel] = useState(route?.upstream_model ?? (seed?.channel === initialChannel ? seed?.upstream ?? "" : ""));
   const [apis, setApis] = useState<Api[]>(route?.apis ?? ["chat", "responses"]);
   const [priority, setPriority] = useState<string>(route?.priority != null ? String(route.priority) : "");
   const [weight, setWeight] = useState<string>(route?.weight != null ? String(route.weight) : "");
   const [enabled, setEnabled] = useState(route?.enabled ?? true);
 
-  const selectedChannel = channels.find((c) => c.id === channelId);
+  const selectedChannel = channelMap.get(channelId);
   const catalog = catalogModels(selectedChannel?.catalog ?? []);
+  const numericPriority = priority.trim() === "" ? null : Number(priority);
+  const numericWeight = weight.trim() === "" ? null : Number(weight);
+  const validPriority = numericPriority === null || (Number.isInteger(numericPriority) && numericPriority >= -2147483648 && numericPriority <= 2147483647);
+  const validWeight = numericWeight === null || (Number.isInteger(numericWeight) && numericWeight >= 1 && numericWeight <= 4294967295);
+  const draft: ModelRoute = {
+    id: route?.id ?? "new-route",
+    model: model.trim(), upstream_model: upstreamModel.trim(), channel_id: channelId,
+    apis, enabled, priority: validPriority ? numericPriority : null, weight: validWeight ? numericWeight : null,
+  };
+  const previewRoutes = routes.filter((item) => item.model === draft.model && item.id !== route?.id);
+  if (draft.upstream_model && selectedChannel && validPriority && validWeight) previewRoutes.push(draft);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!model.trim() || !upstreamModel.trim() || !channelId || apis.length === 0) {
+    if (!draft.model || !draft.upstream_model || !selectedChannel || apis.length === 0) {
       action.setError("请填写公开模型名称、选择上游渠道与至少一种协议");
+      return;
+    }
+    if (!validPriority || !validWeight) {
+      action.setError("优先级须为整数，权重须为正整数");
       return;
     }
     await action.run(async () => {
       await api(route ? `/models/${encodeURIComponent(route.id)}` : "/models", {
         method: route ? "PUT" : "POST",
         body: {
-          model: model.trim(),
-          upstream_model: upstreamModel.trim(),
-          channel_id: channelId,
-          apis,
-          enabled,
-          priority: priority.trim() === "" ? null : Number(priority),
-          weight: weight.trim() === "" ? null : Number(weight),
+          model: draft.model,
+          upstream_model: draft.upstream_model,
+          channel_id: draft.channel_id,
+          apis: draft.apis,
+          enabled: draft.enabled,
+          priority: draft.priority,
+          weight: draft.weight,
         },
       });
       toast.success("模型路由已保存");
@@ -103,8 +193,8 @@ function RouteEditor({
   return (
     <Drawer
       title={route ? "编辑模型路由" : "添加模型路由"}
-      subtitle="配置公开模型名与单个上游渠道的映射与覆盖权重"
-      widthClass="max-w-lg"
+      subtitle="选择上游、协议与同层流量权重"
+      widthClass="max-w-2xl"
       onClose={() => {
         if (!action.busy) onClose();
       }}
@@ -139,7 +229,10 @@ function RouteEditor({
         <Field label="目标上游渠道" required>
           <NativeSelect
             value={channelId}
-            onChange={setChannelId}
+            onChange={(id) => {
+              setChannelId(id);
+              setUpstreamModel("");
+            }}
             disabled={action.busy}
             options={channels.map((c) => ({
               value: c.id,
@@ -148,34 +241,37 @@ function RouteEditor({
           />
         </Field>
 
-        <Field
-          label="上游模型 ID"
-          required
-          hint="网关向上游发送的实际模型名。公开名称和上游 ID 均以 * 结尾时自动透传后缀。"
-        >
+        {catalog.length > 0 && (
+          <Field label="从渠道目录选择模型">
+            <NativeSelect
+              value={catalog.includes(upstreamModel) ? upstreamModel : ""}
+              placeholder="选择目录模型…"
+              onChange={setUpstreamModel}
+              disabled={action.busy}
+              options={catalog.map((value) => ({ value, label: value }))}
+            />
+          </Field>
+        )}
+        <Field label="上游模型 ID" required hint="公开名称和上游 ID 均以 * 结尾时，网关会保留匹配的后缀。">
           <Input
-            list="route-catalog-suggestions"
-            placeholder="输入或从目录选择上游模型 ID"
+            placeholder="输入模型 ID 或从渠道目录选择"
             value={upstreamModel}
             onChange={(e) => setUpstreamModel(e.target.value)}
-            disabled={action.busy}
+            disabled={action.busy || !selectedChannel}
             className="mono"
           />
-          <datalist id="route-catalog-suggestions">
-            {catalog.map((m) => (
-              <option key={m} value={m} />
-            ))}
-          </datalist>
         </Field>
 
         <Field label="支持的 API 协议" required>
           <div className="flex flex-wrap gap-2">
-            {(["chat", "responses"] as Api[]).map((apiKey) => {
+            {routeApis.map((apiKey) => {
               const active = apis.includes(apiKey);
               return (
                 <button
                   key={apiKey}
                   type="button"
+                  aria-pressed={active}
+                  disabled={action.busy}
                   onClick={() =>
                     setApis((prev) =>
                       prev.includes(apiKey) ? prev.filter((x) => x !== apiKey) : [...prev, apiKey],
@@ -195,32 +291,41 @@ function RouteEditor({
           </div>
         </Field>
 
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="优先级覆盖（可选）" hint="留空则继承渠道优先级">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="优先级" hint="数字越大越优先，同优先级按权重分流。">
             <Input
               type="number"
-              placeholder="继承渠道"
+              min={-2147483648}
+              max={2147483647}
+              placeholder={`继承渠道 ${selectedChannel?.priority ?? "–"}`}
               value={priority}
               onChange={(e) => setPriority(e.target.value)}
               disabled={action.busy}
             />
           </Field>
-          <Field label="权重覆盖（可选）" hint="留空则继承渠道权重">
+          <Field label="权重" hint="留空继承渠道权重，可在下方预览同层占比。">
             <Input
               type="number"
               min={1}
-              placeholder="继承渠道"
+              max={4294967295}
+              placeholder={`继承渠道 ${selectedChannel?.weight ?? "–"}`}
               value={weight}
               onChange={(e) => setWeight(e.target.value)}
               disabled={action.busy}
             />
           </Field>
         </div>
+        {(priority !== "" || weight !== "") && (
+          <Button variant="ghost" size="xs" disabled={action.busy} onClick={() => { setPriority(""); setWeight(""); }}>
+            恢复继承渠道设置
+          </Button>
+        )}
 
         <div className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 px-4 py-3">
           <span className="text-xs font-medium text-[var(--text)]">启用此路由</span>
           <Switch checked={enabled} onChange={setEnabled} disabled={action.busy} />
         </div>
+        {draft.model && <RouteShares routes={previewRoutes} channels={channelMap} editedId={draft.id} />}
 
         <ErrorBox>{action.error}</ErrorBox>
       </form>
@@ -261,16 +366,17 @@ export function Models({ seed }: { seed?: ModelSeed }) {
     [data, channelMap, term],
   );
 
-  // Group routes by public model name (Sub2API Composite Route style)
+  const visibleModels = new Set(matches.map((route) => route.model));
   const groupedModels = useMemo(() => {
     const groups = new Map<string, ModelRoute[]>();
-    for (const r of matches) {
+    for (const r of data) {
       const list = groups.get(r.model) ?? [];
       list.push(r);
       groups.set(r.model, list);
     }
     return [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  }, [matches]);
+  }, [data]);
+  const visibleGroups = groupedModels.filter(([model]) => visibleModels.has(model));
 
   function close() {
     setDialog(undefined);
@@ -370,36 +476,24 @@ export function Models({ seed }: { seed?: ModelSeed }) {
         </Panel>
       ) : view === "grouped" ? (
         <div className="space-y-3">
-          {groupedModels.map(([publicModel, groupRoutes]) => {
-            const isOpen = expanded[publicModel] ?? groupedModels.length <= 12;
+          {visibleGroups.map(([publicModel, groupRoutes]) => {
+            const isOpen = expanded[publicModel] ?? visibleGroups.length <= 12;
             const activeRoutes = groupRoutes.filter((r) => {
               const ch = channelMap.get(r.channel_id);
               return r.enabled && ch?.enabled;
             });
-            const topPriority = activeRoutes.length
-              ? Math.max(...activeRoutes.map((r) => r.priority ?? channelMap.get(r.channel_id)?.priority ?? 0))
-              : null;
-            const topTierWeightSum = activeRoutes
-              .filter((r) => (r.priority ?? channelMap.get(r.channel_id)?.priority ?? 0) === topPriority)
-              .reduce((sum, r) => sum + (r.weight ?? channelMap.get(r.channel_id)?.weight ?? 1), 0);
 
             const allApis = [...new Set(groupRoutes.flatMap((r) => r.apis))];
 
             return (
               <Card key={publicModel} className="overflow-hidden">
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setExpanded((prev) => ({ ...prev, [publicModel]: !isOpen }))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setExpanded((prev) => ({ ...prev, [publicModel]: !isOpen }));
-                    }
-                  }}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[var(--surface)] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-4">
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => setExpanded((prev) => ({ ...prev, [publicModel]: !isOpen }))}
+                    className="flex min-h-10 min-w-0 flex-1 flex-wrap items-center gap-2 rounded-lg px-2 text-left hover:bg-[var(--surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--primary)]"
+                  >
                     {isOpen ? (
                       <ChevronDown className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
                     ) : (
@@ -407,18 +501,18 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                     )}
                     <Layers className="h-4 w-4 text-[var(--primary)] shrink-0" />
                     <strong className="text-sm font-semibold text-[var(--text)] truncate">{publicModel}</strong>
-                    <div className="flex items-center gap-1">
+                    <span className="flex flex-wrap items-center gap-1">
                       {allApis.map((a) => (
                         <Badge key={a} tone="primary">
                           {a === "chat" ? "Chat" : "Responses"}
                         </Badge>
                       ))}
-                    </div>
-                  </div>
+                    </span>
+                  </button>
 
-                  <div className="flex items-center gap-2.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex flex-wrap items-center gap-2">
                     <Badge tone={activeRoutes.length > 0 ? "good" : "warn"}>
-                      可用渠道 {activeRoutes.length} / {groupRoutes.length}
+                      启用路由 {activeRoutes.length} / {groupRoutes.length}
                     </Badge>
                     <Button
                       variant="outline"
@@ -426,20 +520,22 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                       icon={<Plus className="h-3 w-3" />}
                       onClick={() => setDialog({ kind: "create", publicModel })}
                     >
-                      挂接备用渠道
+                      添加渠道
                     </Button>
                   </div>
                 </div>
 
                 {isOpen && (
-                  <div className="border-t border-[var(--border)] overflow-x-auto">
+                  <div className="space-y-3 border-t border-[var(--border)] p-3 sm:p-4">
+                    <RouteShares routes={groupRoutes} channels={channelMap} />
+                    <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
                     <table className="w-full text-xs">
                       <thead className="bg-[var(--surface-muted)]/50 text-[var(--text-muted)]">
                         <tr>
                           <th className="px-4 py-2 text-left font-medium">上游渠道</th>
                           <th className="px-4 py-2 text-left font-medium">上游模型 ID</th>
                           <th className="px-4 py-2 text-left font-medium">健康状态</th>
-                          <th className="px-4 py-2 text-left font-medium">优先级 / 权重占比</th>
+                          <th className="px-4 py-2 text-left font-medium">优先级 / 权重</th>
                           <th className="px-4 py-2 text-left font-medium">协议</th>
                           <th className="px-4 py-2 text-center font-medium">状态</th>
                           <th className="px-4 py-2 text-right font-medium">操作</th>
@@ -458,10 +554,6 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                             const rt = runtimeMap[route.channel_id];
                             const effPriority = route.priority ?? ch?.priority ?? 0;
                             const effWeight = route.weight ?? ch?.weight ?? 1;
-                            const isTopTier =
-                              route.enabled && ch?.enabled && topPriority !== null && effPriority === topPriority;
-                            const share =
-                              isTopTier && topTierWeightSum > 0 ? Math.round((effWeight / topTierWeightSum) * 100) : 0;
 
                             return (
                               <tr key={route.id} className="hover:bg-[var(--surface-hover)]">
@@ -480,15 +572,14 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                                   <ChannelHealthBadge enabled={Boolean(ch?.enabled)} runtime={rt} />
                                 </td>
                                 <td className="px-4 py-2.5 min-w-[150px]">
-                                  <div className="flex items-center justify-between text-[11px] tabular-nums mb-1">
-                                    <span>
-                                      P{effPriority} · W{effWeight}
-                                    </span>
-                                    <span className="text-[var(--text-muted)]">
-                                      {isTopTier ? `主层级 ${share}%` : route.enabled && ch?.enabled ? "备用层" : "停用"}
-                                    </span>
+                                  <div className="text-[11px] tabular-nums">
+                                    {effPriority} / {effWeight}
+                                    {(route.priority == null || route.weight == null) && (
+                                      <span className="ml-1 text-[var(--text-muted)]">
+                                        · {route.priority == null && route.weight == null ? "继承渠道" : route.priority == null ? "优先级继承" : "权重继承"}
+                                      </span>
+                                    )}
                                   </div>
-                                  {isTopTier && <ProgressBar value={share} tone="primary" />}
                                 </td>
                                 <td className="px-4 py-2.5">
                                   <div className="flex items-center gap-1">
@@ -525,6 +616,7 @@ export function Models({ seed }: { seed?: ModelSeed }) {
                           })}
                       </tbody>
                     </table>
+                    </div>
                   </div>
                 )}
               </Card>
@@ -627,6 +719,8 @@ export function Models({ seed }: { seed?: ModelSeed }) {
         <RouteEditor
           route={dialog.kind === "edit" ? dialog.route : undefined}
           channels={channelList}
+          channelMap={channelMap}
+          routes={data}
           seed={seed}
           defaultPublicModel={dialog.kind === "create" ? dialog.publicModel : undefined}
           onClose={close}

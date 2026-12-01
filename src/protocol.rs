@@ -170,37 +170,52 @@ fn replace(input: &[u8], span: Range<usize>, model: &str) -> Bytes {
 #[derive(Default)]
 pub(crate) struct Frames {
     buffer: BytesMut,
+    chunk: Bytes,
     scanned: usize,
     line_start: usize,
 }
 
 impl Frames {
-    pub fn push(&mut self, data: &[u8]) -> std::io::Result<()> {
-        if self.buffer.len().saturating_add(data.len()) > STREAM_FRAME_LIMIT {
+    pub fn push(&mut self, data: Bytes) -> std::io::Result<()> {
+        let pending = self.buffer.len() + self.chunk.len();
+        if pending.saturating_add(data.len()) > STREAM_FRAME_LIMIT {
             return Err(std::io::Error::other(
                 "upstream SSE frame exceeds gateway limit",
             ));
         }
-        self.buffer.extend_from_slice(data);
+        if pending == 0 {
+            self.chunk = data;
+        } else {
+            // Only copy when an event spans network chunks.
+            if !self.chunk.is_empty() {
+                self.buffer.extend_from_slice(&std::mem::take(&mut self.chunk));
+            }
+            self.buffer.extend_from_slice(&data);
+        }
         Ok(())
     }
 
     pub fn next(&mut self) -> Option<Bytes> {
-        while self.scanned < self.buffer.len() {
+        let input = if self.chunk.is_empty() { &self.buffer[..] } else { &self.chunk[..] };
+        while self.scanned < input.len() {
             let at = self.scanned;
-            let byte = self.buffer[at];
-            if byte == b'\r' && at + 1 == self.buffer.len() {
+            let byte = input[at];
+            if byte == b'\r' && at + 1 == input.len() {
                 return None;
             }
             self.scanned += 1;
             if !matches!(byte, b'\r' | b'\n') {
                 continue;
             }
-            if byte == b'\r' && self.buffer.get(at + 1) == Some(&b'\n') {
+            if byte == b'\r' && input.get(at + 1) == Some(&b'\n') {
                 self.scanned += 1;
             }
             if at == self.line_start {
-                let frame = self.buffer.split_to(self.scanned).freeze();
+                let frame = if self.chunk.is_empty() {
+                    self.buffer.split_to(self.scanned).freeze()
+                } else {
+                    self.chunk.split_to(self.scanned)
+                };
                 self.scanned = 0;
                 self.line_start = 0;
                 return Some(frame);
@@ -211,7 +226,11 @@ impl Frames {
     }
 
     pub fn tail(&mut self) -> Bytes {
-        self.buffer.split().freeze()
+        if self.chunk.is_empty() {
+            self.buffer.split().freeze()
+        } else {
+            std::mem::take(&mut self.chunk)
+        }
     }
 }
 
@@ -343,6 +362,16 @@ pub(crate) fn effective_data(api: Api, payload: &Value) -> bool {
             )
 }
 
+pub(crate) fn visible_text(api: Api, payload: &Value) -> bool {
+    let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+    match api {
+        Api::Chat => payload["choices"].as_array().is_some_and(|choices| {
+            choices.iter().any(|choice| nonempty(&choice["delta"]["content"]))
+        }),
+        Api::Responses => payload["type"] == "response.output_text.delta" && nonempty(&payload["delta"]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,13 +382,25 @@ mod tests {
         let mut frames = Frames::default();
         let mut seen = Vec::new();
         for byte in bytes {
-            frames.push(&[*byte]).unwrap();
+            frames.push(Bytes::copy_from_slice(&[*byte])).unwrap();
             while let Some(raw) = frames.next() {
                 seen.push(Frame::parse(&raw).rewrite(raw, Api::Responses, "down"));
             }
         }
         assert_eq!(seen[0], Bytes::from_static(b": ping\r\n\r\n"));
         assert_eq!(seen[1], Bytes::from_static(b"event: response.created\r\ndata: {\"type\":\"response.created\",\r\ndata: \"response\":{\"model\":\"down\",\"text\":\"up\"}}\r\n\r\n"));
+    }
+
+    #[test]
+    fn complete_sse_frames_and_partial_tail_keep_their_boundaries() {
+        let mut frames = Frames::default();
+        frames.push(Bytes::from_static(b": ready\n\ndata: one\n\ndata: tw")).unwrap();
+        assert_eq!(frames.next().unwrap(), b": ready\n\n".as_slice());
+        assert_eq!(frames.next().unwrap(), b"data: one\n\n".as_slice());
+        assert!(frames.next().is_none());
+        frames.push(Bytes::from_static(b"o\n\ndata: partial")).unwrap();
+        assert_eq!(frames.next().unwrap(), b"data: two\n\n".as_slice());
+        assert_eq!(frames.tail(), b"data: partial".as_slice());
     }
 
     #[test]
@@ -372,5 +413,9 @@ mod tests {
             Api::Responses,
             &serde_json::json!({"type":"response.function_call_arguments.delta","delta":"{}"})
         ));
+        let reasoning = serde_json::json!({"choices":[{"delta":{"reasoning_content":"internal"}}]});
+        assert!(effective_data(Api::Chat, &reasoning));
+        assert!(!visible_text(Api::Chat, &reasoning));
+        assert!(visible_text(Api::Chat, &serde_json::json!({"choices":[{"delta":{"content":"OK"}}]})));
     }
 }

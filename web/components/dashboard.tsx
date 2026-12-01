@@ -62,6 +62,7 @@ import {
   Empty,
   ErrorBox,
   Loading,
+  NativeSelect,
   Outcome,
   Panel,
   PanelLink,
@@ -72,7 +73,13 @@ import {
   useAction,
 } from "./ui";
 
-const periods = [
+const shortPeriods = [
+  { label: "1 分钟", value: 60 },
+  { label: "5 分钟", value: 300 },
+  { label: "10 分钟", value: 600 },
+];
+
+const longPeriods = [
   { label: "1 小时", value: 3600 },
   { label: "24 小时", value: 86400 },
   { label: "7 天", value: 604800 },
@@ -88,11 +95,13 @@ export function Dashboard() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [chartTab, setChartTab] = useState<"traffic" | "tokens" | "latency">("traffic");
 
+  const shortRange = range.seconds > 0 && range.seconds <= 600;
   const from = range.seconds ? range.end - range.seconds : undefined;
-  const stats = useResource<Stats>(query("/stats", { from }));
-  const timeseries = useResource<TimeseriesResponse>(query("/stats/timeseries", { from }));
+  const to = range.seconds ? range.end : undefined;
+  const stats = useResource<Stats>(query("/stats", { from, to }), range.seconds);
+  const timeseries = useResource<TimeseriesResponse>(query("/stats/timeseries", { from, to }), range.seconds);
   const health = useResource<Health>("/health");
-  const logs = useResource<RequestLog[]>(query("/logs", { from, limit: 8 }));
+  const logs = useResource<RequestLog[]>(query("/logs", { from, to, limit: 8 }), range.seconds);
   const channels = useResource<Channel[]>("/channels");
   const models = useResource<ModelRoute[]>("/models");
   const keys = useResource<AccessKey[]>("/keys");
@@ -100,13 +109,17 @@ export function Dashboard() {
   useEffect(() => {
     if (!autoRefresh) return;
     const id = setInterval(() => {
-      const end = Math.floor(Date.now() / 1000);
-      setRange((prev) => ({ ...prev, end }));
+      if (range.seconds) {
+        setRange((prev) => ({ ...prev, end: Math.floor(Date.now() / 1000) }));
+      } else {
+        stats.refresh();
+        timeseries.refresh();
+        logs.refresh();
+      }
       health.refresh();
-    }, 10_000);
+    }, shortRange ? 5_000 : 10_000);
     return () => clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRefresh]);
+  }, [autoRefresh, range.seconds, shortRange, stats.refresh, timeseries.refresh, logs.refresh, health.refresh]);
 
   function refreshAll() {
     const end = Math.floor(Date.now() / 1000);
@@ -155,11 +168,27 @@ export function Dashboard() {
     .reduce((acc, c) => acc + c.weight, 0);
 
   const bucketSecs = timeseries.data?.bucket_secs ?? 3600;
-  const chartData = (timeseries.data?.series ?? []).map((pt) => ({
-    ...pt,
-    label: formatShortTime(pt.ts, bucketSecs),
-    uncached_input: Math.max(0, pt.input_tokens - pt.cached_tokens),
+  const series = timeseries.data?.series ?? [];
+  const visibleSeries = shortRange && from !== undefined && series.length > 0
+    ? (() => {
+        const byTime = new Map(series.map((point) => [point.ts, point]));
+        const first = Math.floor(from / bucketSecs) * bucketSecs;
+        const count = Math.floor((range.end - first) / bucketSecs) + 1;
+        return Array.from({ length: count }, (_, index) => {
+          const ts = first + index * bucketSecs;
+          return byTime.get(ts) ?? {
+            ts, success: 0, failed: 0, incomplete: 0, cancelled: 0,
+            input_tokens: 0, output_tokens: 0, cached_tokens: 0, avg_ttft_ms: null, avg_elapsed_ms: null,
+          };
+        });
+      })()
+    : series;
+  const chartData = visibleSeries.map((point) => ({
+    ...point,
+    label: formatShortTime(point.ts, bucketSecs),
+    uncached_input: Math.max(0, point.input_tokens - point.cached_tokens),
   }));
+  const granularity = bucketSecs >= 86400 ? "按天" : bucketSecs >= 3600 ? "按小时" : bucketSecs === 60 ? "按分钟" : `每 ${bucketSecs} 秒`;
 
   const anyLoading = stats.loading || timeseries.loading || health.loading || logs.loading;
 
@@ -181,16 +210,29 @@ export function Dashboard() {
     <div className="space-y-4">
       {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Segmented
-          aria-label="统计时间范围"
-          value={range.seconds}
-          options={periods}
-          onChange={(seconds) => setRange({ seconds, end: Math.floor(Date.now() / 1000) })}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented
+            aria-label="短时统计范围"
+            value={range.seconds}
+            options={shortPeriods}
+            onChange={(seconds) => setRange({ seconds, end: Math.floor(Date.now() / 1000) })}
+          />
+          <div className="w-32">
+            <NativeSelect
+              aria-label="更长统计时段"
+              value={shortRange ? "" : String(range.seconds)}
+              options={longPeriods.map(({ label, value }) => ({ label, value: String(value) }))}
+              placeholder="更长时段"
+              onChange={(seconds) => {
+                if (seconds) setRange({ seconds: Number(seconds), end: Math.floor(Date.now() / 1000) });
+              }}
+            />
+          </div>
+        </div>
         <div className="flex items-center gap-3">
           <label className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)] cursor-pointer select-none">
-            <Switch checked={autoRefresh} onChange={setAutoRefresh} aria-label="每 10 秒自动刷新" />
-            <span>实时监控</span>
+            <Switch checked={autoRefresh} onChange={setAutoRefresh} aria-label="自动刷新" />
+            <span>{autoRefresh ? `每 ${shortRange ? 5 : 10} 秒刷新` : "已暂停"}</span>
           </label>
           <Refresh loading={anyLoading} onClick={refreshAll} />
         </div>
@@ -304,7 +346,7 @@ export function Dashboard() {
       {/* Time-Series Analytics Chart Panel */}
       <Panel
         title="流量与性能趋势"
-        detail={timeseries.data ? `聚合粒度 ${bucketSecs >= 86400 ? "按天" : bucketSecs >= 3600 ? "按小时" : "按分钟"}` : "按时间分桶聚合"}
+        detail={timeseries.data ? `聚合粒度 ${granularity}` : undefined}
         action={
           <Segmented
             aria-label="趋势图维度"
@@ -343,6 +385,7 @@ export function Dashboard() {
                   <Bar dataKey="success" name="成功" stackId="req" fill="#10b981" radius={[0, 0, 0, 0]} />
                   <Bar dataKey="incomplete" name="未完成" stackId="req" fill="#f59e0b" />
                   <Bar dataKey="failed" name="失败" stackId="req" fill="#f43f5e" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="cancelled" name="已取消" stackId="req" fill="var(--text-muted)" />
                 </BarChart>
               ) : chartTab === "tokens" ? (
                 <AreaChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
@@ -390,8 +433,8 @@ export function Dashboard() {
                       color: "var(--text)",
                     }}
                   />
-                  <Line type="monotone" dataKey="avg_ttft_ms" name="平均 TTFT" stroke="#6366f1" strokeWidth={2} dot={false} connectNulls />
-                  <Line type="monotone" dataKey="avg_elapsed_ms" name="平均总耗时" stroke="#f59e0b" strokeWidth={2} dot={false} connectNulls />
+                  <Line type="monotone" dataKey="avg_ttft_ms" name="平均首字延迟" stroke="var(--primary)" strokeWidth={2} dot={shortRange} connectNulls={!shortRange} />
+                  <Line type="monotone" dataKey="avg_elapsed_ms" name="平均总耗时" stroke="var(--warning)" strokeWidth={2} dot={shortRange} connectNulls={!shortRange} />
                 </LineChart>
               )}
             </ResponsiveContainer>

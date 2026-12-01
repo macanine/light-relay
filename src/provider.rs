@@ -20,7 +20,7 @@ const GO_PREFIX: &str = "/inference/go";
 const GO_OPENAI: &str = "/openai/v1";
 
 pub(crate) struct Clients {
-    profiles: DashMap<(u64, u64), Client>,
+    profiles: DashMap<u64, Client>,
 }
 
 impl Clients {
@@ -31,7 +31,7 @@ impl Clients {
     }
 
     pub(crate) fn client(&self, channel: &Channel) -> Result<Client> {
-        let profile = (channel.timeout_ms, channel.connect_timeout_ms);
+        let profile = channel.connect_timeout_ms;
         if let Some(client) = self.profiles.get(&profile) {
             return Ok(client.clone());
         }
@@ -40,11 +40,13 @@ impl Clients {
             dashmap::mapref::entry::Entry::Occupied(entry) => Ok(entry.get().clone()),
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 let client = Client::builder()
-                    .timeout(Duration::from_millis(profile.0))
-                    .connect_timeout(Duration::from_millis(profile.1))
+                    .connect_timeout(Duration::from_millis(profile))
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never())
                     .pool_max_idle_per_host(16)
+                    .http2_keep_alive_interval(Duration::from_secs(30))
+                    .http2_keep_alive_timeout(Duration::from_secs(10))
+                    .http2_keep_alive_while_idle(true)
                     .no_proxy()
                     .resolve("localhost", SocketAddr::from(([127, 0, 0, 1], 0)))
                     .user_agent(USER_AGENT)
@@ -1433,6 +1435,47 @@ mod tests {
         assert_eq!(parsed.terminal, Some("completed"));
         assert!(parsed.first_payload_ms.is_some());
         assert_eq!(parsed.usage.unwrap()["input_tokens"], 5);
+    }
+
+    #[tokio::test]
+    async fn upstream_connections_are_reused_across_request_timeouts() {
+        use axum::extract::ConnectInfo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = Router::new().route(
+            "/",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap| async move {
+                Json(json!({"peer": peer.to_string(), "auth": headers["authorization"].to_str().unwrap()}))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, upstream.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+        let clients = Clients::new();
+        let mut channel = Channel {
+            key: "first-account".into(),
+            ..Channel::default()
+        };
+        let request = |channel: &Channel| {
+            authenticate(clients.client(channel).unwrap().get(&origin), channel, None)
+                .timeout(Duration::from_millis(channel.timeout_ms))
+        };
+        let first: Value = request(&channel).send().await.unwrap().json().await.unwrap();
+
+        channel.key = "second-account".into();
+        channel.timeout_ms += 1_000;
+        let second: Value = request(&channel).send().await.unwrap().json().await.unwrap();
+        assert_eq!(first["peer"], second["peer"]);
+        assert_eq!(first["auth"], "Bearer first-account");
+        assert_eq!(second["auth"], "Bearer second-account");
+
+        channel.connect_timeout_ms += 1_000;
+        let third: Value = request(&channel).send().await.unwrap().json().await.unwrap();
+        assert_ne!(second["peer"], third["peer"]);
+        server.abort();
     }
 
     #[tokio::test]

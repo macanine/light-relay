@@ -151,7 +151,8 @@ function useModelDiscovery() {
         signal: controller.signal,
       });
       const sorted = catalogModels(models);
-      if (!controller.signal.aborted) setState({ models: sorted });
+      if (controller.signal.aborted) return undefined;
+      setState({ models: sorted });
       return sorted;
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -489,7 +490,7 @@ function ChannelEditor({
   const [probeResult, setProbeResult] = useState<ProbeReport>();
   const [saveVerified, setSaveVerified] = useState(true);
 
-  const busy = saveAction.busy || testAction.busy;
+  const busy = saveAction.busy || testAction.busy || discovery.busy;
   const sameAccount = channel?.provider === provider && channel?.base_url === baseUrl.trim() && !key.trim();
   const availableModels = discovery.models ?? (sameAccount ? catalogModels(channel?.catalog ?? []) : []);
 
@@ -499,6 +500,7 @@ function ChannelEditor({
     }
     setProvider(nextProvider);
     discovery.reset();
+    setProbeModel("");
     setProbeResult(undefined);
   }
 
@@ -714,7 +716,11 @@ function ChannelEditor({
                   inputMode="url"
                   spellCheck={false}
                   value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
+                  onChange={(e) => {
+                    setBaseUrl(e.target.value);
+                    discovery.reset();
+                    setProbeResult(undefined);
+                  }}
                   disabled={busy}
                 />
               </Field>
@@ -729,7 +735,11 @@ function ChannelEditor({
                   autoComplete="new-password"
                   placeholder={channel?.has_key ? "已配置密钥（留空保持不变）" : "sk-..."}
                   value={key}
-                  onChange={(e) => setKey(e.target.value)}
+                  onChange={(e) => {
+                    setKey(e.target.value);
+                    discovery.reset();
+                    setProbeResult(undefined);
+                  }}
                   disabled={busy}
                 />
               </Field>
@@ -999,21 +1009,30 @@ function ChannelEditor({
           {tab === "probe" && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-end gap-2">
+              {availableModels.length > 0 && (
+                <Field label="从渠道目录选择诊断模型" className="sm:w-64">
+                  <NativeSelect
+                    value={availableModels.includes(probeModel) ? probeModel : ""}
+                    placeholder="选择目录模型…"
+                    disabled={busy}
+                    onChange={(value) => {
+                      setProbeModel(value);
+                      setProbeResult(undefined);
+                    }}
+                    options={availableModels.map((value) => ({ value, label: value }))}
+                  />
+                </Field>
+              )}
                 <Field label="诊断模型（可选）" className="flex-1 min-w-[220px]">
                   <Input
-                    list="probe-catalog-models"
-                    placeholder="选择已获取模型或直接输入模型 ID"
+                    placeholder="输入模型 ID"
                     value={probeModel}
+                    disabled={busy}
                     onChange={(e) => {
                       setProbeModel(e.target.value);
                       setProbeResult(undefined);
                     }}
                   />
-                  <datalist id="probe-catalog-models">
-                    {availableModels.map((m) => (
-                      <option key={m} value={m} />
-                    ))}
-                  </datalist>
                 </Field>
                 <Button
                   variant="outline"
