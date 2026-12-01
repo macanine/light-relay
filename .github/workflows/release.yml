@@ -1,0 +1,176 @@
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "light-relay") | .version')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - run: npm --prefix web ci
+      - run: npm --prefix web run build:embedded
+      - run: cargo test --features embedded-ui --locked
+      - name: Validate Compose
+        env:
+          RELAY_PG_PASSWORD: config-check
+          RELAY_SECRET: config-check
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.yaml -f compose.ha.yaml config --quiet
+
+  package:
+    if: github.ref_type == 'tag'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux-x86_64
+          - runner: ubuntu-22.04-arm
+            target: linux-aarch64
+          - runner: macos-15-intel
+            target: macos-x86_64
+          - runner: macos-15
+            target: macos-aarch64
+          - runner: windows-2025
+            target: windows-x86_64
+    env:
+      RELAY_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm --prefix web ci
+      - run: npm --prefix web run build:embedded
+      - run: cargo build --features embedded-ui --release --locked
+      - name: Archive Unix binary
+        if: runner.os != 'Windows'
+        run: tar -czf "light-relay-${RELAY_TARGET}.tar.gz" -C target/release light-relay
+      - name: Archive Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/light-relay.exe -DestinationPath "light-relay-$env:RELAY_TARGET.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: |
+            light-relay-*.tar.gz
+            light-relay-*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  image:
+    if: github.ref_type == 'tag'
+    needs: [check, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-linux-*
+          path: release-binaries
+      - name: Unpack Linux binaries
+        run: |
+          mkdir -p release-binaries/amd64 release-binaries/arm64
+          tar -xzf release-binaries/binary-linux-x86_64/light-relay-linux-x86_64.tar.gz -C release-binaries/amd64
+          tar -xzf release-binaries/binary-linux-aarch64/light-relay-linux-aarch64.tar.gz -C release-binaries/arm64
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: metadata
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [check, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: release-assets
+        run: sha256sum light-relay-* > SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --generate-notes
+          fi
+
+  deploy:
+    if: github.ref_type == 'tag' && vars.LIGHT_RELAY_DEPLOY_DIR != ''
+    needs: [release, image]
+    runs-on: [self-hosted, light-relay]
+    concurrency: light-relay-deploy
+    permissions:
+      packages: read
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Deploy tagged image with Compose
+        shell: bash
+        env:
+          DEPLOY_DIR: ${{ vars.LIGHT_RELAY_DEPLOY_DIR }}
+          RELAY_IMAGE: ghcr.io/macanine/light-relay:${{ github.ref_name }}
+        run: |
+          cd "$DEPLOY_DIR"
+          docker compose -f compose.yaml pull gateway
+          docker compose -f compose.yaml up -d --no-build --wait --wait-timeout 120
+          curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:8080/readyz

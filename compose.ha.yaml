@@ -1,0 +1,25 @@
+services:
+  gateway:
+    ports: !reset []
+    environment:
+      RELAY_CONCURRENCY_SLOTS: 2
+      RELAY_CONCURRENCY_SLOT: 0
+  gateway-b:
+    extends:
+      file: compose.yaml
+      service: gateway
+    ports: !reset []
+    environment:
+      RELAY_CONCURRENCY_SLOTS: 2
+      RELAY_CONCURRENCY_SLOT: 1
+  proxy:
+    image: nginx:alpine
+    volumes:
+      - ./deploy/nginx-ha.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - '127.0.0.1:3000:8080'
+      - '127.0.0.1:8080:8080'
+    depends_on:
+      - gateway
+      - gateway-b
+    restart: unless-stopped

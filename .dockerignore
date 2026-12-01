@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+target
+data
+web/node_modules
+web/.next
+web/dist
+web/*.tsbuildinfo
+web/.env*
+**/*.db
+**/*.pem
