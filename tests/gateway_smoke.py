@@ -361,6 +361,8 @@ def run():
         scoped = admin("/keys", {"name": pool_model, "models": [only_a, pool_model],
             "channel_ids": [channels[0], third["id"]]})
         assert scoped["channel_ids"] == sorted([channels[0], third["id"]])
+        # The earlier hard-bound 429 leaves native-a throttled for its Retry-After window.
+        eventually(primary_available)
         seen = collections.Counter()
         for index in range(18):
             status, _, body = http(a, "/v1/chat/completions", scoped["key"],
