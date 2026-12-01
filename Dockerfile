@@ -13,8 +13,14 @@ COPY src src
 COPY --from=frontend /src/web/dist web/dist
 RUN cargo build --features embedded-ui --release --locked
 
-FROM debian:bookworm-slim AS runtime
+# Certificates and the service user are architecture-independent, so they are prepared on the
+# build platform; the runtime stage then needs no emulated RUN steps for foreign architectures.
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS base-files
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && useradd --system relay
+
+FROM debian:bookworm-slim AS runtime
+COPY --from=base-files /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=base-files /etc/passwd /etc/group /etc/
 USER relay
 ENV RELAY_LISTEN=0.0.0.0:8080
 EXPOSE 8080

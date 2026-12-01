@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
   SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
@@ -32,6 +36,9 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate release version
         if: env.RELEASE_TAG != ''
         run: |
@@ -58,14 +65,20 @@ jobs:
         include:
           - runner: ubuntu-22.04
             target: linux-x86_64
+            triple: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
             target: linux-aarch64
-          - runner: macos-15-intel
+            triple: aarch64-unknown-linux-gnu
+          # Cross-compiling on Apple silicon is several times faster than the Intel runner.
+          - runner: macos-15
             target: macos-x86_64
+            triple: x86_64-apple-darwin
           - runner: macos-15
             target: macos-aarch64
+            triple: aarch64-apple-darwin
           - runner: windows-2025
             target: windows-x86_64
+            triple: x86_64-pc-windows-msvc
     env:
       RELAY_TARGET: ${{ matrix.target }}
     steps:
@@ -78,16 +91,18 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
       - run: npm --prefix web ci
       - run: npm --prefix web run build:embedded
-      - run: cargo build --features embedded-ui --release --locked
+      - run: cargo build --features embedded-ui --release --locked --target ${{ matrix.triple }}
       - name: Archive Unix binary
         if: runner.os != 'Windows'
-        run: tar -czf "light-relay-${RELAY_TARGET}.tar.gz" -C target/release light-relay
+        run: tar -czf "light-relay-${RELAY_TARGET}.tar.gz" -C target/${{ matrix.triple }}/release light-relay
       - name: Archive Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path target/release/light-relay.exe -DestinationPath "light-relay-$env:RELAY_TARGET.zip"
+        run: Compress-Archive -Path target/${{ matrix.triple }}/release/light-relay.exe -DestinationPath "light-relay-$env:RELAY_TARGET.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: binary-${{ matrix.target }}
@@ -117,9 +132,6 @@ jobs:
           mkdir -p release-binaries/amd64 release-binaries/arm64
           tar -xzf release-binaries/binary-linux-x86_64/light-relay-linux-x86_64.tar.gz -C release-binaries/amd64
           tar -xzf release-binaries/binary-linux-aarch64/light-relay-linux-aarch64.tar.gz -C release-binaries/arm64
-      - uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
