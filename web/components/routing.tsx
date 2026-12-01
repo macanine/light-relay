@@ -1,20 +1,41 @@
 "use client";
 
-import { Activity, ArrowRight, ChevronLeft, ChevronRight, GitBranch, History, Pause, Play, Radio, Server, Waypoints } from "lucide-react";
+import {
+  Activity,
+  ArrowRight,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  GitBranch,
+  History,
+  Pause,
+  Play,
+  Radio,
+  Server,
+} from "lucide-react";
 import { useRouter } from "next/navigation";
 import { Fragment, useEffect, useState } from "react";
 import { errorMessage, useApi, useResource } from "../lib/api";
 import { useRoutingStream } from "../lib/routing-stream";
-import { formatDate, label, query } from "../lib/types";
+import { apiLabels, formatDate, formatMs, label, outcomeLabel, query } from "../lib/types";
 import type { Channel, RouteEvent } from "../lib/types";
-import { Badge, Button, Details, Empty, ErrorBox, Field, Loading, Panel, PanelLink, Toggle } from "./ui";
+import { Badge, Button, Details, Empty, ErrorBox, Input, Loading, Panel, PanelLink, Switch, cn } from "./ui";
 
 const graph = [
-  { name: "请求", icon: Radio, stages: ["received", "model_mapped"] },
-  { name: "路由策略", icon: GitBranch, stages: ["session_identified", "candidates_filtered", "prefix_matched", "migration"] },
-  { name: "上游", icon: Server, stages: ["channel_selected", "upstream_sent", "upstream_response", "first_token", "failover", "health"] },
-  { name: "结果", icon: Activity, stages: ["finished"] },
+  { name: "请求接收", icon: Radio, stages: ["received", "model_mapped"] },
+  {
+    name: "路由策略",
+    icon: GitBranch,
+    stages: ["session_identified", "candidates_filtered", "prefix_matched", "migration"],
+  },
+  {
+    name: "上游调度",
+    icon: Server,
+    stages: ["channel_selected", "upstream_sent", "upstream_response", "first_token", "failover", "health"],
+  },
+  { name: "结果输出", icon: Activity, stages: ["finished"] },
 ];
+
 const descriptions: Record<string, string> = {
   received: "已收到请求",
   model_mapped: "已完成模型映射",
@@ -24,65 +45,255 @@ const descriptions: Record<string, string> = {
   channel_selected: "已选择渠道",
   upstream_sent: "已发送至上游",
   upstream_response: "上游已响应",
-  first_token: "已收到首个模型数据片段",
+  first_token: "已收到首个数据片段",
   failover: "故障转移",
   migration: "已迁移会话",
   finished: "请求已结束",
-  health: "渠道健康状态已更新",
+  health: "渠道健康状态更新",
 };
-const streamLabels = { connecting: "连接中", live: "实时", reconnecting: "重新连接中", paused: "已暂停" };
+
+const streamLabels = { connecting: "连接中", live: "实时推送中", reconnecting: "重连中", paused: "已暂停" };
 
 function eventStatus(event?: RouteEvent) {
   const detail = event?.detail as { outcome?: string } | undefined;
   if (event?.stage === "finished") {
     switch (detail?.outcome) {
-      case "failed": return { text: "请求失败", tone: "bad" } as const;
-      case "cancelled": return { text: "请求已取消", tone: "warn" } as const;
-      case "incomplete": return { text: "请求未完成", tone: "warn" } as const;
-      case "success": return { text: "请求成功", tone: "good" } as const;
+      case "failed":
+        return { text: "请求失败", tone: "bad" as const };
+      case "cancelled":
+        return { text: "请求已取消", tone: "warn" as const };
+      case "incomplete":
+        return { text: "请求未完成", tone: "warn" as const };
+      case "success":
+        return { text: "请求成功", tone: "good" as const };
     }
   }
-  if (event?.stage === "failover") return { text: descriptions.failover, tone: "warn" } as const;
-  return { text: event ? descriptions[event.stage] ?? label(event.stage) : "", tone: "neutral" } as const;
+  if (event?.stage === "failover") return { text: descriptions.failover, tone: "warn" as const };
+  return { text: event ? descriptions[event.stage] ?? label(event.stage) : "", tone: "neutral" as const };
 }
 
-function RouteGraph({ event, names, reduced }: { event?: RouteEvent; names: Map<string, string>; reduced: boolean }) {
+function RouteGraph({
+  event,
+  names,
+  reduced,
+}: {
+  event?: RouteEvent;
+  names: Map<string, string>;
+  reduced: boolean;
+}) {
   const active = graph.findIndex((node) => node.stages.includes(event?.stage ?? ""));
   const channel = event?.channel_id ? names.get(event.channel_id) ?? event.channel_id : null;
   const status = eventStatus(event);
-  return <div className="route-map" data-reduced={reduced} data-tone={status.tone}>
-    <ol aria-label="路由阶段" className="route-graph">
-      {graph.map(({ name, icon: Icon }, index) => <Fragment key={name}>
-        {index > 0 && <li className={`route-edge ${active === index ? "route-edge-active" : ""}`} aria-hidden="true"><span key={active === index ? event?.seq : undefined} /><ArrowRight /></li>}
-        <li className={`route-node ${active === index ? "route-node-active" : ""}`} aria-current={active === index ? "step" : undefined}>
-          <div className="route-node-icon"><Icon /></div><div><strong>{name}</strong>{active === index && event && <small>{status.text}</small>}</div>
-        </li>
-      </Fragment>)}
-    </ol>
-    {event && <div className="route-caption" aria-live="polite" aria-atomic="true">
-      {channel && <Badge tone={status.tone}>{channel}</Badge>}<code title={event.request_id}>{event.request_id}</code>
-    </div>}
-  </div>;
+
+  const toneActiveStyle =
+    status.tone === "bad"
+      ? "border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]"
+      : status.tone === "warn"
+        ? "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]"
+        : "border-[var(--primary-border)] bg-[var(--primary-soft)] text-[var(--primary)]";
+
+  return (
+    <div className="p-4 bg-[var(--surface-muted)]/30 space-y-3">
+      <ol aria-label="路由阶段" className="grid grid-cols-1 md:grid-cols-[1fr_auto_1fr_auto_1fr_auto_1fr] items-center gap-2">
+        {graph.map(({ name, icon: Icon }, index) => {
+          const isCurrent = active === index;
+          return (
+            <Fragment key={name}>
+              {index > 0 && (
+                <li aria-hidden="true" className="hidden md:flex items-center justify-center relative w-8 text-[var(--border-strong)]">
+                  <div className={cn("h-px w-full bg-current", isCurrent && "text-[var(--primary)]")} />
+                  {isCurrent && !reduced && (
+                    <span
+                      key={event?.seq}
+                      className="route-pulse-dot absolute left-0 h-1.5 w-1.5 rounded-full bg-[var(--primary)]"
+                    />
+                  )}
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0 -ml-1" />
+                </li>
+              )}
+              <li
+                aria-current={isCurrent ? "step" : undefined}
+                className={cn(
+                  "flex items-center gap-3 rounded-xl border p-3 transition-colors bg-[var(--surface)]",
+                  isCurrent ? toneActiveStyle : "border-[var(--border)] text-[var(--text)]",
+                )}
+              >
+                <div
+                  className={cn(
+                    "grid h-8 w-8 shrink-0 place-items-center rounded-lg",
+                    isCurrent ? "bg-white/60 dark:bg-black/20" : "bg-[var(--surface-muted)] text-[var(--text-muted)]",
+                  )}
+                >
+                  <Icon className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">{name}</div>
+                  <div className="text-[11px] opacity-80 truncate">
+                    {isCurrent && event ? status.text : "等待阶段"}
+                  </div>
+                </div>
+              </li>
+            </Fragment>
+          );
+        })}
+      </ol>
+
+      {event && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+          {channel && <Badge tone={status.tone}>{channel}</Badge>}
+          <code className="mono text-[11px] break-all">{event.request_id}</code>
+        </div>
+      )}
+    </div>
+  );
 }
 
-function EventList({ events, activeSeq, names, replay, select }: { events: RouteEvent[]; activeSeq?: number; names: Map<string, string>; replay?: (id: string) => void; select?: (index: number) => void }) {
-  return <ol className="event-list">
-    {events.map((event, index) => {
-      const status = eventStatus(event);
-      return <li key={event.seq} data-tone={status.tone} className={event.seq === activeSeq ? "event-active" : ""} aria-current={select && event.seq === activeSeq ? "step" : undefined}>
-      <span className="event-marker" />
-      <div className="event-info">
-        <div className="event-title">
-          {select ? <button type="button" className="event-stage" onClick={() => select(index)}>{status.text}</button> : <strong>{status.text}</strong>}
-          {event.channel_id && <Badge>{names.get(event.channel_id) ?? event.channel_id}</Badge>}
+const eventFieldLabels: Record<string, string> = {
+  api: "接口",
+  model: "模型",
+  upstream_model: "上游模型",
+  candidate_count: "匹配路由数",
+  config_version: "配置版本",
+  eligible: "符合条件的路由数",
+  enabled: "关联启用渠道的路由数",
+  present: "已识别会话",
+  bound: "命中会话绑定",
+  hard_bound: "固定渠道",
+  depth: "前缀深度",
+  affinity: "命中亲和性",
+  attempt: "尝试序号",
+  from: "原渠道",
+  session_id: "会话 ID",
+  prefix_opportunity_loss: "前缀机会损失",
+  unit: "单位",
+  status: "HTTP 状态",
+  outcome: "结果",
+  elapsed_ms: "耗时",
+  reason: "原因",
+  error: "错误",
+};
+
+function EventDetail({ detail, names }: { detail: unknown; names: Map<string, string> }) {
+  const [open, setOpen] = useState(false);
+  const fields = detail && typeof detail === "object" && !Array.isArray(detail) ? Object.entries(detail) : [];
+  const items = fields.flatMap(([key, value]) => {
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return [];
+    let text = String(value);
+    if (typeof value === "boolean") text = value ? "是" : "否";
+    if (key === "api" && (value === "chat" || value === "responses")) text = apiLabels[value];
+    if (key === "from" && typeof value === "string") text = names.get(value) ?? value;
+    if (key === "outcome" && typeof value === "string") text = outcomeLabel(value);
+    if (key === "elapsed_ms") text = formatMs(value);
+    if (key === "unit" && value === "boundaries") text = "边界";
+    return [{ key, label: eventFieldLabels[key] ?? label(key), text }];
+  });
+
+  return (
+    <div className="mt-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+      >
+        <ChevronDown className={cn("h-3 w-3 transition-transform", open && "rotate-180")} />
+        <span>事件详情</span>
+      </button>
+      {open && (
+        <div className="mt-2 space-y-2">
+          {items.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {items.map((item) => (
+                <div key={item.key} className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/40 px-2.5 py-1.5 text-[11px]">
+                  <div className="text-[var(--text-muted)]">{item.label}</div>
+                  <div className="font-medium text-[var(--text)] break-all">{item.text}</div>
+                </div>
+              ))}
+            </div>
+          )}
+          <Details value={detail} title="原始事件字段" />
         </div>
-        <div className="event-meta"><time dateTime={new Date(event.at * 1000).toISOString()}>{formatDate(event.at)}</time><span>#{event.seq}</span>{replay && <code title={event.request_id}>{event.request_id}</code>}</div>
-        {event.detail !== undefined && event.detail !== null && <Details value={event.detail} title="事件详情" />}
-      </div>
-      {replay && <Button className="event-replay" variant="ghost" aria-label={`回放请求 ${event.request_id}`} onClick={() => replay(event.request_id)}><History />回放</Button>}
-      </li>;
-    })}
-  </ol>;
+      )}
+    </div>
+  );
+}
+
+function EventList({
+  events,
+  activeSeq,
+  names,
+  replay,
+  select,
+}: {
+  events: RouteEvent[];
+  activeSeq?: number;
+  names: Map<string, string>;
+  replay?: (id: string) => void;
+  select?: (index: number) => void;
+}) {
+  return (
+    <div className="divide-y divide-[var(--border)]">
+      {events.map((event, index) => {
+        const status = eventStatus(event);
+        const active = event.seq === activeSeq;
+        const dotColor =
+          status.tone === "bad"
+            ? "bg-[var(--danger)]"
+            : status.tone === "warn"
+              ? "bg-[var(--warning)]"
+              : status.tone === "good"
+                ? "bg-[var(--success)]"
+                : active
+                  ? "bg-[var(--primary)]"
+                  : "bg-[var(--border-strong)]";
+
+        return (
+          <div
+            key={event.seq}
+            className={cn(
+              "flex items-start justify-between gap-3 px-4 py-3 transition-colors",
+              active && "bg-[var(--primary-soft)]/30",
+            )}
+          >
+            <div className="flex items-start gap-3 min-w-0 flex-1">
+              <span className={cn("mt-1.5 h-2 w-2 rounded-full shrink-0", dotColor)} />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {select ? (
+                    <button
+                      type="button"
+                      onClick={() => select(index)}
+                      className="font-semibold text-[var(--primary)] hover:underline cursor-pointer"
+                    >
+                      {status.text}
+                    </button>
+                  ) : (
+                    <strong className="font-semibold text-[var(--text)]">{status.text}</strong>
+                  )}
+                  {event.channel_id && <Badge>{names.get(event.channel_id) ?? event.channel_id}</Badge>}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                  <span>{formatDate(event.at)}</span>
+                  <span>#{event.seq}</span>
+                  {replay && <code className="mono">{event.request_id}</code>}
+                </div>
+                {event.detail != null && <EventDetail detail={event.detail} names={names} />}
+              </div>
+            </div>
+            {replay && (
+              <Button
+                variant="ghost"
+                size="xs"
+                icon={<History className="h-3.5 w-3.5" />}
+                onClick={() => replay(event.request_id)}
+              >
+                回放
+              </Button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function Replay({ id, names, reduced }: { id: string; names: Map<string, string>; reduced: boolean }) {
@@ -100,7 +311,9 @@ function Replay({ id, names, reduced }: { id: string; names: Map<string, string>
       let after = 0;
       try {
         while (!controller.signal.aborted) {
-          const page = await api<RouteEvent[]>(query("/routing/history", { request_id: id, after, limit: 1000 }), { signal: controller.signal });
+          const page = await api<RouteEvent[]>(query("/routing/history", { request_id: id, after, limit: 1000 }), {
+            signal: controller.signal,
+          });
           if (!page.length) break;
           page.sort((left, right) => left.seq - right.seq);
           const newest = page[page.length - 1].seq;
@@ -110,8 +323,8 @@ function Replay({ id, names, reduced }: { id: string; names: Map<string, string>
           if (page.length < 1000) break;
         }
         if (!controller.signal.aborted) setEvents(rows);
-      } catch (error) {
-        if (!controller.signal.aborted) setError(errorMessage(error));
+      } catch (err) {
+        if (!controller.signal.aborted) setError(errorMessage(err));
       }
     }
     void load();
@@ -120,6 +333,7 @@ function Replay({ id, names, reduced }: { id: string; names: Map<string, string>
 
   const event = events?.[index];
   const next = events?.[index + 1];
+
   useEffect(() => {
     if (!playing || !event || !next) return;
     const delay = Math.max(550, Math.min(3000, (next.at - event.at) * 1000));
@@ -127,64 +341,176 @@ function Replay({ id, names, reduced }: { id: string; names: Map<string, string>
     return () => clearTimeout(timer);
   }, [event, index, next, playing]);
 
-  function jump(step: number) { setPlaying(false); setIndex(step); }
-  return <>
-    <Panel title="请求回放" detail={id} action={<PanelLink href={query("/logs", { request_id: id })}>请求日志</PanelLink>}>
-      <ErrorBox>{error}</ErrorBox>
-      {error && <div className="panel-body"><Button onClick={() => { setError(""); setRetry((attempt) => attempt + 1); }}>重新加载历史记录</Button></div>}
-      {!events && !error && <Loading title="正在加载已记录的事件…" />}
-      {events?.length === 0 && <Empty title="此请求暂无事件" action={<Button onClick={() => { setEvents(undefined); setRetry((attempt) => attempt + 1); }}>重试</Button>} />}
-      {events && events.length > 0 && <><RouteGraph event={event} names={names} reduced={reduced} />
-        <div className="playback">
-          <Button className="icon-button" aria-label="上一条事件" disabled={index === 0} onClick={() => jump(index - 1)}><ChevronLeft /></Button>
-          <Button disabled={events.length < 2} onClick={() => {
-            if (playing && next) { setPlaying(false); return; }
-            if (!next) setIndex(0);
-            setPlaying(true);
-          }}>{playing && next ? <><Pause />暂停</> : <><Play />{index === events.length - 1 ? "重新播放" : "播放"}</>}</Button>
-          <Button className="icon-button" aria-label="下一条事件" disabled={!next} onClick={() => jump(index + 1)}><ChevronRight /></Button>
-          <input type="range" aria-label="回放进度" aria-valuetext={`第 ${index + 1} 条事件，共 ${events.length} 条`} min={0} max={events.length - 1} value={index} onChange={(input) => jump(Number(input.target.value))} />
-          <span className="mono muted">{index + 1} / {events.length}</span>
-        </div>
-      </>}
-    </Panel>
-    {events && events.length > 0 && <Panel title="事件记录"><EventList events={events} activeSeq={event?.seq} names={names} select={jump} /></Panel>}
-  </>;
+  function jump(step: number) {
+    setPlaying(false);
+    setIndex(step);
+  }
+
+  return (
+    <div className="space-y-4">
+      <Panel
+        title="请求路由回放"
+        detail={id}
+        action={<PanelLink href={query("/logs", { request_id: id })}>查看日志</PanelLink>}
+      >
+        <ErrorBox className="m-4">{error}</ErrorBox>
+        {error && (
+          <div className="px-4 pb-4">
+            <Button
+              onClick={() => {
+                setError("");
+                setRetry((a) => a + 1);
+              }}
+            >
+              重新加载
+            </Button>
+          </div>
+        )}
+        {!events && !error && <Loading title="正在加载已记录的事件…" />}
+        {events?.length === 0 && <Empty title="此请求暂无路由事件" />}
+        {events && events.length > 0 && (
+          <>
+            <RouteGraph event={event} names={names} reduced={reduced} />
+            <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border)] px-4 py-3">
+              <Button
+                variant="outline"
+                size="xs"
+                aria-label="上一条事件"
+                disabled={index === 0}
+                icon={<ChevronLeft className="h-3.5 w-3.5" />}
+                onClick={() => jump(index - 1)}
+              />
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={events.length < 2}
+                icon={playing && next ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  if (playing && next) {
+                    setPlaying(false);
+                    return;
+                  }
+                  if (!next) setIndex(0);
+                  setPlaying(true);
+                }}
+              >
+                {playing && next ? "暂停" : index === events.length - 1 ? "重新播放" : "播放"}
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                aria-label="下一条事件"
+                disabled={!next}
+                icon={<ChevronRight className="h-3.5 w-3.5" />}
+                onClick={() => jump(index + 1)}
+              />
+              <input
+                type="range"
+                aria-label="回放进度"
+                min={0}
+                max={Math.max(1, events.length - 1)}
+                value={index}
+                disabled={events.length < 2}
+                onChange={(e) => jump(Number(e.target.value))}
+                className="flex-1 min-w-[120px] accent-[var(--primary)]"
+              />
+              <span className="mono text-xs text-[var(--text-muted)] tabular-nums">
+                {index + 1} / {events.length}
+              </span>
+            </div>
+          </>
+        )}
+      </Panel>
+      {events && events.length > 0 && (
+        <Panel title="事件时间线">
+          <EventList events={events} activeSeq={event?.seq} names={names} select={jump} />
+        </Panel>
+      )}
+    </div>
+  );
 }
 
 export function Routing({ requestId, onSessionExpired }: { requestId?: string; onSessionExpired: () => void }) {
   const router = useRouter();
-  const [id, setId] = useState(requestId ?? "");
   const [paused, setPaused] = useState(false);
   const [reduced, setReduced] = useState(false);
+  const [searchId, setSearchId] = useState(requestId ?? "");
   const channels = useResource<Channel[]>("/channels");
-  const names = new Map((channels.data ?? []).map((channel) => [channel.id, channel.name]));
+  const names = new Map((channels.data ?? []).map((c) => [c.id, c.name]));
   const { events, connection } = useRoutingStream(!requestId && !paused, onSessionExpired);
   const current = events[events.length - 1];
 
   function replay(value: string) {
-    setId(value);
     router.push(query("/routing", { request_id: value }));
   }
-  return <div className="stack">
-    <div className="page-toolbar routing-toolbar">
-      <form className="inline-filter" onSubmit={(event) => { event.preventDefault(); if (id.trim()) replay(id.trim()); }}>
-        <Field label="请求 ID"><input aria-label="要回放的请求 ID" placeholder="输入请求 ID…" value={id} onChange={(event) => setId(event.target.value)} required /></Field>
-        <Button type="submit" disabled={!id.trim()}><History />加载回放</Button>
-      </form>
-      <div className="toolbar-actions">
-        <Toggle label="减少动态效果" checked={reduced} onChange={setReduced} />
-        {requestId ? <Button variant="primary" onClick={() => { setId(""); router.push("/routing"); }}><Radio />返回实时视图</Button> : <Button onClick={() => setPaused(!paused)}>{paused ? <><Play />恢复实时更新</> : <><Pause />暂停实时更新</>}</Button>}
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <form
+          className="flex items-center gap-2 flex-1 max-w-md"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (searchId.trim()) replay(searchId.trim());
+          }}
+        >
+          <Input
+            placeholder="输入请求 ID 回放路由轨迹…"
+            value={searchId}
+            onChange={(e) => setSearchId(e.target.value)}
+            className="mono text-xs"
+          />
+          <Button type="submit" variant="outline" disabled={!searchId.trim()} icon={<History className="h-3.5 w-3.5" />}>
+            回放
+          </Button>
+        </form>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)] cursor-pointer">
+            <Switch checked={reduced} onChange={setReduced} aria-label="减少动态效果" />
+            <span>减弱动画</span>
+          </label>
+          {requestId ? (
+            <Button variant="primary" icon={<Radio className="h-3.5 w-3.5" />} onClick={() => router.push("/routing")}>
+              返回实时流
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              icon={paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              onClick={() => setPaused(!paused)}
+            >
+              {paused ? "恢复实时推送" : "暂停推送"}
+            </Button>
+          )}
+        </div>
       </div>
+
+      <ErrorBox>{channels.error}</ErrorBox>
+
+      {requestId ? (
+        <Replay key={requestId} id={requestId} names={names} reduced={reduced} />
+      ) : (
+        <>
+          <Panel
+            title="实时路由拓扑"
+            action={
+              <Badge tone={connection === "live" ? "good" : connection === "reconnecting" ? "warn" : "neutral"}>
+                {streamLabels[connection]}
+              </Badge>
+            }
+          >
+            <RouteGraph event={current} names={names} reduced={reduced} />
+          </Panel>
+          <Panel title="实时事件流" detail={`最近 ${events.length} 条`}>
+            {events.length ? (
+              <EventList events={[...events].reverse()} activeSeq={current?.seq} names={names} replay={replay} />
+            ) : (
+              <Empty title={paused ? "事件流已暂停" : "等待新的路由事件…"} />
+            )}
+          </Panel>
+        </>
+      )}
     </div>
-    <ErrorBox>{channels.error}</ErrorBox>
-    {requestId ? <Replay key={requestId} id={requestId} names={names} reduced={reduced} /> : <>
-      <Panel title="路由路径" action={connection === "reconnecting" && <Badge tone="warn">{streamLabels.reconnecting}</Badge>}>
-        <RouteGraph event={current} names={names} reduced={reduced} />
-      </Panel>
-      <Panel title="实时事件" action={<Waypoints className="panel-symbol" aria-hidden="true" />}>
-        {events.length ? <EventList events={[...events].reverse()} activeSeq={current?.seq} names={names} replay={replay} /> : <Empty title={paused ? "事件流已暂停" : "尚未收到路由事件"} />}
-      </Panel>
-    </>}
-  </div>;
+  );
 }

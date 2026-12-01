@@ -54,7 +54,7 @@ struct ChannelState {
     max_concurrency: usize,
     throttled_until: Option<Instant>,
     unreachable_until: Option<Instant>,
-    quarantined: bool,
+    quarantined_until: Option<Instant>,
     models: HashMap<Api, HashMap<Arc<str>, ModelHealth>>,
     weights: HashMap<Api, HashMap<String, i64>>,
 }
@@ -68,7 +68,7 @@ impl ChannelState {
             max_concurrency: channel.max_concurrency,
             throttled_until: None,
             unreachable_until: None,
-            quarantined: false,
+            quarantined_until: None,
             models: HashMap::new(),
             weights: HashMap::new(),
         }
@@ -90,7 +90,12 @@ impl ChannelState {
         (models.get_mut(model).expect("model health exists"), key)
     }
 
-    fn success_or_failure(&mut self, outcome: Outcome, instant: Instant) -> Option<bool> {
+    fn success_or_failure(
+        &mut self,
+        outcome: Outcome,
+        instant: Instant,
+        settings: &Settings,
+    ) -> Option<bool> {
         match outcome {
             Outcome::Neutral => None,
             Outcome::Throttle(delay) => {
@@ -106,10 +111,22 @@ impl ChannelState {
                 Some(false)
             }
             Outcome::Credential => {
-                self.quarantined = true;
+                let delay = if settings.quarantine_cooldown_secs == 0 {
+                    Duration::from_secs(u64::from(u32::MAX))
+                } else {
+                    Duration::from_secs(settings.quarantine_cooldown_secs)
+                };
+                let until = deadline(instant, delay);
+                self.quarantined_until =
+                    Some(self.quarantined_until.map_or(until, |old| old.max(until)));
                 None
             }
-            Outcome::Success => Some(true),
+            Outcome::Success => {
+                self.quarantined_until = None;
+                self.throttled_until = None;
+                self.unreachable_until = None;
+                Some(true)
+            }
             Outcome::Failure => Some(false),
         }
     }
@@ -310,26 +327,24 @@ impl Routing {
             return exact;
         }
 
-        let mut pattern = None;
+        let best = snapshot
+            .routes
+            .iter()
+            .filter(|route| route.enabled && route.apis.contains(&api))
+            .filter_map(|route| {
+                let prefix = terminal_pattern(&route.model)?;
+                model
+                    .starts_with(prefix)
+                    .then_some((prefix.len(), route.model.as_str()))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)));
+        let Some((_, pattern)) = best else {
+            return Vec::new();
+        };
         snapshot
             .routes
             .iter()
-            .filter(|route| {
-                if !route.enabled || !route.apis.contains(&api) {
-                    return false;
-                }
-                match pattern {
-                    Some(first) => route.model == first,
-                    None => {
-                        let matches = terminal_pattern(&route.model)
-                            .is_some_and(|prefix| model.starts_with(prefix));
-                        if matches {
-                            pattern = Some(route.model.as_str());
-                        }
-                        matches
-                    }
-                }
-            })
+            .filter(|route| route.enabled && route.apis.contains(&api) && route.model == pattern)
             .collect()
     }
 
@@ -386,7 +401,7 @@ impl Routing {
             let Some(state) = channels.get(&channel.id).filter(|state| {
                 state.enabled
                     && state.generation == channel.generation
-                    && !state.quarantined
+                    && state.quarantined_until.is_none_or(|until| until <= instant)
                     && state.throttled_until.is_none_or(|until| until <= instant)
                     && state.unreachable_until.is_none_or(|until| until <= instant)
             }) else {
@@ -554,7 +569,7 @@ impl Routing {
         else {
             return;
         };
-        let Some(success) = state.success_or_failure(outcome, instant) else {
+        let Some(success) = state.success_or_failure(outcome, instant, settings) else {
             return;
         };
         let health = state
@@ -585,13 +600,33 @@ impl Routing {
         else {
             return;
         };
-        let Some(success) = state.success_or_failure(outcome, instant) else {
+        let Some(success) = state.success_or_failure(outcome, instant, settings) else {
             return;
         };
         let (health, _) = state.model_mut(api, model);
         if health.available(instant) {
             health.record(success, elapsed, instant, settings);
         }
+    }
+
+    pub(crate) fn reset_channel(&self, channel_id: &str) -> bool {
+        let mut scheduler = self.scheduler.lock().expect("routing state poisoned");
+        let Some(state) = scheduler.channels.get_mut(channel_id) else {
+            return false;
+        };
+        state.throttled_until = None;
+        state.unreachable_until = None;
+        state.quarantined_until = None;
+        for models in state.models.values_mut() {
+            for health in models.values_mut() {
+                health.failures = 0;
+                health.open_until = None;
+                health.probe = None;
+                health.success_ewma = 1.0;
+                health.epoch = health.epoch.wrapping_add(1);
+            }
+        }
+        true
     }
 
     pub(crate) fn status(&self) -> Value {
@@ -618,6 +653,7 @@ impl Routing {
                         })
                     })
                     .collect::<Vec<_>>();
+                let quarantine_ms = remaining_ms(state.quarantined_until, instant);
                 (
                     id.clone(),
                     json!({
@@ -625,7 +661,8 @@ impl Routing {
                         "enabled": state.enabled,
                         "in_flight": state.in_flight.load(Ordering::Relaxed),
                         "max_concurrency": state.max_concurrency,
-                        "quarantined": state.quarantined,
+                        "quarantined": quarantine_ms > 0,
+                        "quarantine_ms": quarantine_ms,
                         "throttle_ms": remaining_ms(state.throttled_until, instant),
                         "unreachable_ms": remaining_ms(state.unreachable_until, instant),
                         "models": models,
@@ -1160,6 +1197,16 @@ mod tests {
         assert_eq!(rotated.channel.generation, "v2");
         let fresh = pick(&runtime, &next, "chat", Api::Chat, Some("b\0v1"), None).unwrap();
         assert!(!fresh.affinity);
+
+        runtime.feedback(
+            &fresh,
+            Outcome::Credential,
+            Duration::ZERO,
+            &next.settings,
+        );
+        assert!(pick(&runtime, &next, "chat", Api::Chat, None, Some(fresh.channel.id.as_str())).is_none());
+        assert!(runtime.reset_channel(&fresh.channel.id));
+        assert!(pick(&runtime, &next, "chat", Api::Chat, None, Some(fresh.channel.id.as_str())).is_some());
     }
 
     #[test]
@@ -1168,9 +1215,9 @@ mod tests {
         let mut snapshot = fixture();
         snapshot.routes.extend([
             route("invalid", "pub*-invalid*", "literal", "a"),
+            route("broader-first", "pub*", "broader-*", "a"),
             route("exact", "public-one", "exact-vendor", "a"),
             route("wild-a", "public-*", "vendor-*", "a"),
-            route("broader", "pub*", "broader-*", "a"),
             route("wild-b", "public-*", "vendor-*", "b"),
         ]);
         let ids = |model| {
@@ -1183,10 +1230,10 @@ mod tests {
         assert_eq!(ids("public-one"), ["exact"]);
         assert_eq!(ids("public-two"), ["wild-a", "wild-b"]);
         assert_eq!(
-            upstream_model(&snapshot.routes[4], "public-two"),
+            upstream_model(&snapshot.routes[5], "public-two"),
             "vendor-two"
         );
-        assert_eq!(ids("pub*-invalid-tail"), ["broader"]);
+        assert_eq!(ids("pub*-invalid-tail"), ["broader-first"]);
     }
 
     #[test]

@@ -1,106 +1,418 @@
 "use client";
 
-import { Copy, Eye, KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
+import { Copy, Ellipsis, Eye, KeyRound, Plus, Search, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { toast } from "sonner";
 import { useApi, useResource } from "../lib/api";
-import { formatDate, formatNumber } from "../lib/types";
-import type { AccessKey, Data, ModelRoute } from "../lib/types";
-import { Badge, Button, DeleteDialog, Details, Dialog, Empty, Enabled, ErrorBox, Field, FormActions, Loading, ModelInput, Notice, Panel, Refresh, Table, Toggle, useAction } from "./ui";
+import { formatDate, formatMs, formatNumber, providerLabels } from "../lib/types";
+import type { AccessKey, Channel, Data, ModelRoute } from "../lib/types";
+import {
+  Badge,
+  Button,
+  DeleteDialog,
+  Details,
+  Drawer,
+  DropdownMenu,
+  Empty,
+  Enabled,
+  ErrorBox,
+  Field,
+  Input,
+  Loading,
+  Modal,
+  MultiSelect,
+  Notice,
+  Panel,
+  Refresh,
+  Switch,
+  useAction,
+} from "./ui";
 
-function KeyEditor({ item, onClose, onSaved }: { item?: AccessKey; onClose: () => void; onSaved: (key?: string) => void }) {
+function KeyEditor({
+  item,
+  onClose,
+  onSaved,
+}: {
+  item?: AccessKey;
+  onClose: () => void;
+  onSaved: (key?: string) => void;
+}) {
   const api = useApi();
   const action = useAction();
   const routes = useResource<ModelRoute[]>("/models");
-  const [model, setModel] = useState("");
-  const [models, setModels] = useState(item?.models ?? []);
+  const channels = useResource<Channel[]>("/channels");
+
+  const [name, setName] = useState(item?.name ?? "");
+  const [models, setModels] = useState<string[]>(item?.models ?? []);
+  const [channelIds, setChannelIds] = useState<string[]>(item?.channel_ids ?? []);
   const [enabled, setEnabled] = useState(item?.enabled ?? true);
-  const choices = [...new Set(routes.data?.map((route) => route.model) ?? [])].filter((name) => !models.includes(name)).sort();
-  return <Dialog title={item ? "编辑 API 密钥" : "签发 API 密钥"} onClose={onClose}>
-    <form className="stack" onSubmit={(event) => {
-      event.preventDefault();
-      const fields = new FormData(event.currentTarget);
-      void action.run(async () => {
-        const extra = model.trim();
-        const allowed = extra && !models.includes(extra) ? [...models, extra] : models;
-        const result = await api<AccessKey>(item ? "/keys/" + encodeURIComponent(item.id) : "/keys", {
-          method: item ? "PUT" : "POST", body: { name: String(fields.get("name")).trim(), enabled, models: allowed },
-        });
-        onSaved(result?.key);
+
+  const modelChoices = [...new Set(routes.data?.map((r) => r.model) ?? [])]
+    .sort()
+    .map((m) => ({ value: m, label: m }));
+  const channelChoices = (channels.data ?? []).map((c) => ({
+    value: c.id,
+    label: `${c.name} (${providerLabels[c.provider]})`,
+  }));
+
+  async function saveKey(e: React.FormEvent) {
+    e.preventDefault();
+    if (!name.trim()) {
+      action.setError("请输入 API 密钥名称");
+      return;
+    }
+    await action.run(async () => {
+      const result = await api<AccessKey>(item ? `/keys/${encodeURIComponent(item.id)}` : "/keys", {
+        method: item ? "PUT" : "POST",
+        body: {
+          name: name.trim(),
+          enabled,
+          models: [...new Set(models.map((m) => m.trim()).filter(Boolean))],
+          channel_ids: channelIds,
+        },
       });
-    }}>
-      <Field label="名称"><input name="name" required defaultValue={item?.name} placeholder="例如生产环境代理" /></Field>
-      <div className="stack compact-stack">
-        <Field label="允许访问的模型" hint="留空可访问所有公开模型。"><ModelInput value={model} onChange={setModel} choices={choices} /></Field>
-        <div className="badge-list">
-          {models.map((name) => <Button key={name} className="chip" aria-label={`移除 ${name}`} onClick={() => setModels(models.filter((value) => value !== name))}>{name} ×</Button>)}
-          {model.trim() && !models.includes(model.trim()) && <Button variant="ghost" onClick={() => { setModels([...models, model.trim()]); setModel(""); }}><Plus />添加模型</Button>}
+      if (!result.key) toast.success("API 密钥已保存");
+      onSaved(result.key);
+    });
+  }
+
+  return (
+    <Drawer
+      title={item ? "编辑 API 密钥" : "签发 API 密钥"}
+      subtitle="配置访问模型范围与允许调度的上游渠道范围"
+      widthClass="max-w-lg"
+      onClose={() => {
+        if (!action.busy) onClose();
+      }}
+      footer={
+        <>
+          <Button variant="outline" disabled={action.busy} onClick={onClose}>
+            取消
+          </Button>
+          <Button type="submit" form="key-editor-form" variant="primary" loading={action.busy}>
+            {item ? "保存密钥" : "签发密钥"}
+          </Button>
+        </>
+      }
+    >
+      <form id="key-editor-form" onSubmit={(e) => void saveKey(e)} className="space-y-4">
+        <Field label="密钥名称" required>
+          <Input
+            placeholder="例如：生产环境 Agent 集群"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            disabled={action.busy}
+          />
+        </Field>
+
+        <Field label="允许访问的公开模型" hint="留空表示允许访问网关上的所有公开模型。支持输入自定义模型名后回车。">
+          <MultiSelect
+            value={models}
+            onChange={setModels}
+            options={modelChoices}
+            placeholder="全部公开模型"
+            allowCustom
+            disabled={action.busy}
+          />
+        </Field>
+
+        <Field label="允许使用的上游渠道" hint="留空表示不限制渠道；勾选后该密钥的请求与 /v1/models 列表仅限于所选渠道。">
+          <MultiSelect
+            value={channelIds}
+            onChange={setChannelIds}
+            options={channelChoices}
+            placeholder="全部可用渠道"
+            disabled={action.busy}
+          />
+        </Field>
+
+        <div className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 px-4 py-3">
+          <div>
+            <div className="text-xs font-medium text-[var(--text)]">启用此密钥</div>
+            <div className="text-[11px] text-[var(--text-muted)]">停用后使用该密钥的 /v1 请求将立即返回 401</div>
+          </div>
+          <Switch checked={enabled} onChange={setEnabled} disabled={action.busy} aria-label="启用密钥" />
         </div>
-      </div>
-      <Toggle label="启用" checked={enabled} onChange={setEnabled} />
-      <ErrorBox>{action.error}</ErrorBox>
-      <FormActions><Button onClick={onClose}>取消</Button><Button type="submit" variant="primary" disabled={action.busy}>{action.busy ? (item ? "正在保存…" : "正在签发…") : item ? "保存密钥" : "签发密钥"}</Button></FormActions>
-    </form>
-  </Dialog>;
+
+        <ErrorBox>{action.error}</ErrorBox>
+      </form>
+    </Drawer>
+  );
 }
 
 function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void }) {
   const action = useAction();
   const [copied, setCopied] = useState(false);
-  return <Dialog title="API 密钥已签发" detail="请立即复制此密钥。网关只会显示一次。" onClose={onClose}>
-    <div className="stack"><Field label="API 密钥"><input readOnly value={secret} className="mono" onFocus={(event) => event.currentTarget.select()} /></Field><ErrorBox>{action.error}</ErrorBox><Notice>{copied ? "密钥已复制到剪贴板。" : undefined}</Notice></div>
-    <FormActions><Button onClick={onClose}>完成</Button><Button variant="primary" onClick={() => void action.run(async () => {
-      if (!navigator.clipboard) throw new Error("请在文本框中选中并复制密钥。");
-      await navigator.clipboard.writeText(secret); setCopied(true);
-    })}><Copy />复制密钥</Button></FormActions>
-  </Dialog>;
+
+  return (
+    <Modal
+      title="API 密钥已签发"
+      detail="请立即复制保存，处于安全考虑网关仅显示这一次完整密钥。"
+      onClose={onClose}
+      closeOnBackdrop={false}
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose}>
+            完成
+          </Button>
+          <Button
+            variant="primary"
+            icon={<Copy className="h-3.5 w-3.5" />}
+            loading={action.busy}
+            onClick={() =>
+              void action.run(async () => {
+                if (!navigator.clipboard) throw new Error("请手动选中输入框内容复制。");
+                await navigator.clipboard.writeText(secret);
+                setCopied(true);
+                toast.success("已复制到剪贴板");
+              })
+            }
+          >
+            复制密钥
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <Input
+          readOnly
+          value={secret}
+          className="mono text-xs bg-[var(--surface-muted)]"
+          onFocus={(e) => e.currentTarget.select()}
+          aria-label="新签发的 API 密钥"
+        />
+        <ErrorBox>{action.error}</ErrorBox>
+        {copied && <Notice>密钥已复制到剪贴板。</Notice>}
+      </div>
+    </Modal>
+  );
 }
 
 function KeyUsage({ item, onClose }: { item: AccessKey; onClose: () => void }) {
-  const usage = useResource<Data>("/keys/" + encodeURIComponent(item.id) + "/usage");
-  return <Dialog title={`${item.name} 的用量`} onClose={onClose}>
-    <ErrorBox>{usage.error}</ErrorBox>{usage.loading && <Loading />}
-    {usage.data && <div className="stack">
-      <dl className="data-grid">
-        <div><dt>请求数</dt><dd>{formatNumber(usage.data.requests)}</dd></div><div><dt>成功请求数</dt><dd>{formatNumber(usage.data.success)}</dd></div>
-        <div><dt>令牌总数</dt><dd>{formatNumber(usage.data.total_tokens)}</dd></div><div><dt>上次使用时间</dt><dd>{formatDate(usage.data.last_used_at)}</dd></div>
-      </dl>
-      <Details value={usage.data} title="完整用量数据" />
-    </div>}
-    <FormActions><Button onClick={onClose}>关闭</Button><Refresh loading={usage.loading} onClick={usage.refresh} /></FormActions>
-  </Dialog>;
+  const usage = useResource<Data>(`/keys/${encodeURIComponent(item.id)}/usage`);
+
+  return (
+    <Modal
+      title={`${item.name} · 用量统计`}
+      onClose={onClose}
+      footer={
+        <>
+          <Refresh loading={usage.loading} onClick={usage.refresh} />
+          <Button variant="primary" onClick={onClose}>
+            关闭
+          </Button>
+        </>
+      }
+    >
+      <ErrorBox>{usage.error}</ErrorBox>
+      {usage.loading && <Loading />}
+      {usage.data && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-2.5 text-xs">
+            <div className="rounded-xl border border-[var(--border)] p-3">
+              <div className="text-[var(--text-muted)]">请求总数 / 成功</div>
+              <div className="mt-1 text-base font-semibold tabular-nums">
+                {formatNumber(usage.data.requests)} / {formatNumber(usage.data.success)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-[var(--border)] p-3">
+              <div className="text-[var(--text-muted)]">总 Token / 缓存命中</div>
+              <div className="mt-1 text-base font-semibold tabular-nums">
+                {formatNumber(usage.data.total_tokens)} / {formatNumber(usage.data.cached_tokens)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-[var(--border)] p-3">
+              <div className="text-[var(--text-muted)]">平均 TTFT / 总耗时</div>
+              <div className="mt-1 text-sm font-medium tabular-nums">
+                {formatMs(usage.data.avg_ttft_ms)} / {formatMs(usage.data.avg_elapsed_ms)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-[var(--border)] p-3">
+              <div className="text-[var(--text-muted)]">上次使用</div>
+              <div className="mt-1 text-sm font-medium">{formatDate(usage.data.last_used_at)}</div>
+            </div>
+          </div>
+          <Details value={usage.data} title="完整用量 JSON" />
+        </div>
+      )}
+    </Modal>
+  );
 }
 
 export function Keys() {
   const api = useApi();
   const keys = useResource<AccessKey[]>("/keys");
+  const channels = useResource<Channel[]>("/channels");
+
   const [dialog, setDialog] = useState<{ kind: "create" } | { kind: "edit" | "usage" | "delete"; item: AccessKey }>();
   const [secret, setSecret] = useState("");
-  const [notice, setNotice] = useState("");
+  const [search, setSearch] = useState("");
+
+  const channelNames = new Map((channels.data ?? []).map((c) => [c.id, c.name]));
+  const term = search.trim().toLowerCase();
+  const matches = (keys.data ?? []).filter((item) =>
+    [item.name, item.id, ...item.models].some((field) => field.toLowerCase().includes(term)),
+  );
   const close = () => setDialog(undefined);
-  return <div className="stack">
-    <div className="page-toolbar toolbar-end"><Refresh loading={keys.loading} onClick={keys.refresh} /><Button variant="primary" onClick={() => setDialog({ kind: "create" })}><Plus />签发密钥</Button></div>
-    <ErrorBox>{keys.error}</ErrorBox><Notice>{notice}</Notice>
-    <Panel title="网关 API 密钥" detail={`已签发 ${keys.data?.length ?? 0} 个密钥`}>
-      {!keys.data && keys.loading ? <Loading /> : keys.data?.length ? <Table columns={["名称", "可访问的模型", "创建时间", "状态", ""]} label="API 密钥">
-        {keys.data.map((item) => <tr key={item.id}>
-          <td><strong className="with-icon"><KeyRound />{item.name}</strong><small className="cell-note mono">{item.id}</small></td>
-          <td><div className="badge-list">{item.models.length ? item.models.map((model) => <Badge key={model}>{model}</Badge>) : <span className="muted">所有模型</span>}</div></td>
-          <td>{formatDate(item.created_at)}</td><td><Enabled enabled={item.enabled} /></td>
-          <td><div className="row-actions">
-            <Button variant="ghost" onClick={() => setDialog({ kind: "usage", item })}><Eye />用量</Button>
-            <Button variant="ghost" className="icon-button" aria-label={`编辑 ${item.name}`} onClick={() => setDialog({ kind: "edit", item })}><Pencil /></Button>
-            <Button variant="ghost" className="icon-button" aria-label={`删除 ${item.name}`} onClick={() => setDialog({ kind: "delete", item })}><Trash2 /></Button>
-          </div></td>
-        </tr>)}
-      </Table> : !keys.error && <Empty title="尚未签发 API 密钥" />}
-    </Panel>
-    {(dialog?.kind === "create" || dialog?.kind === "edit") && <KeyEditor item={dialog.kind === "edit" ? dialog.item : undefined} onClose={close} onSaved={(value) => {
-      close(); keys.refresh(); if (value) setSecret(value); else setNotice("API 密钥已保存。");
-    }} />}
-    {dialog?.kind === "usage" && <KeyUsage item={dialog.item} onClose={close} />}
-    {dialog?.kind === "delete" && <DeleteDialog item={dialog.item.name} onClose={close} remove={async () => {
-      await api("/keys/" + encodeURIComponent(dialog.item.id), { method: "DELETE" }); close(); keys.refresh(); setNotice("API 密钥已删除。");
-    }} />}
-    {secret && <SecretDialog secret={secret} onClose={() => setSecret("")} />}
-  </div>;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="w-full sm:w-80">
+          <Input
+            icon={<Search className="h-3.5 w-3.5" />}
+            placeholder="搜索名称、密钥 ID 或模型…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <div className="flex items-center gap-2">
+          <Refresh loading={keys.loading} onClick={keys.refresh} />
+          <Button variant="primary" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setDialog({ kind: "create" })}>
+            签发密钥
+          </Button>
+        </div>
+      </div>
+
+      <ErrorBox>{keys.error}</ErrorBox>
+
+      <Panel title="网关 API 密钥" detail={`已签发 ${keys.data?.length ?? 0} 个密钥`}>
+        {keys.loading && !keys.data ? (
+          <Loading />
+        ) : matches.length === 0 ? (
+          <Empty
+            title={keys.data?.length ? "没有匹配的 API 密钥" : "尚未签发 API 密钥"}
+            action={
+              !keys.data?.length && (
+                <Button variant="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setDialog({ kind: "create" })}>
+                  签发第一个密钥
+                </Button>
+              )
+            }
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-[var(--surface-muted)]/60 text-[var(--text-muted)]">
+                <tr>
+                  <th className="px-4 py-2.5 text-left font-medium">名称 / ID</th>
+                  <th className="px-4 py-2.5 text-left font-medium">可访问模型</th>
+                  <th className="px-4 py-2.5 text-left font-medium">渠道范围</th>
+                  <th className="px-4 py-2.5 text-left font-medium">创建时间</th>
+                  <th className="px-4 py-2.5 text-left font-medium">状态</th>
+                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border)]">
+                {matches.map((item) => (
+                  <tr key={item.id} className="hover:bg-[var(--surface-hover)]">
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-1.5 font-semibold text-[var(--text)]">
+                        <KeyRound className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        <span>{item.name}</span>
+                      </div>
+                      <div className="mt-0.5 mono text-[11px] text-[var(--text-muted)]">{item.id}</div>
+                    </td>
+                    <td className="px-4 py-3">
+                      {item.models.length ? (
+                        <div className="flex flex-wrap gap-1 max-w-[240px]">
+                          {item.models.map((m) => (
+                            <Badge key={m}>{m}</Badge>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">全部模型</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3">
+                      {item.channel_ids?.length ? (
+                        <div className="flex flex-wrap gap-1 max-w-[220px]">
+                          {item.channel_ids.map((cid) => (
+                            <Badge key={cid} tone="primary">
+                              {channelNames.get(cid) ?? cid}
+                            </Badge>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">全部渠道</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap text-[var(--text-secondary)]">
+                      {formatDate(item.created_at)}
+                    </td>
+                    <td className="px-4 py-3">
+                      <Enabled enabled={item.enabled} />
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon={<Eye className="h-3.5 w-3.5" />}
+                          onClick={() => setDialog({ kind: "usage", item })}
+                        >
+                          用量
+                        </Button>
+                        <Button variant="outline" size="xs" onClick={() => setDialog({ kind: "edit", item })}>
+                          编辑
+                        </Button>
+                        <DropdownMenu
+                          trigger={
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`${item.name} 更多操作`}
+                              icon={<Ellipsis className="h-4 w-4" />}
+                            />
+                          }
+                          items={[
+                            {
+                              key: "delete",
+                              label: "删除密钥",
+                              icon: <Trash2 className="h-3.5 w-3.5" />,
+                              danger: true,
+                              onClick: () => setDialog({ kind: "delete", item }),
+                            },
+                          ]}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      {(dialog?.kind === "create" || dialog?.kind === "edit") && (
+        <KeyEditor
+          item={dialog.kind === "edit" ? dialog.item : undefined}
+          onClose={close}
+          onSaved={(value) => {
+            close();
+            keys.refresh();
+            if (value) setSecret(value);
+          }}
+        />
+      )}
+
+      {dialog?.kind === "usage" && <KeyUsage item={dialog.item} onClose={close} />}
+
+      {dialog?.kind === "delete" && (
+        <DeleteDialog
+          item={dialog.item.name}
+          onClose={close}
+          remove={async () => {
+            await api(`/keys/${encodeURIComponent(dialog.item.id)}`, { method: "DELETE" });
+            close();
+            keys.refresh();
+            toast.success("API 密钥已删除");
+          }}
+        />
+      )}
+
+      {secret && <SecretDialog secret={secret} onClose={() => setSecret("")} />}
+    </div>
+  );
 }

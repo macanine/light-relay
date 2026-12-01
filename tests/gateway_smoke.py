@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run against an isolated DATABASE_URL and a built light-relay binary."""
 import base64
+import collections
 import http.client as http_client
 import json
 import os
@@ -17,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Upstream(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     seen = []
+    catalog_requests = []
     disconnected = threading.Event()
     go_session = None
 
@@ -32,6 +34,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        self.catalog_requests.append((self.path, self.headers.get("Authorization")))
         if self.path == "/inference/go/v1/models":
             base = f"http://127.0.0.1:{self.server.server_port}/inference/go"
             self.send_json(200, {"object": "list", "data": [{"id": "go-chat", "type": "chat",
@@ -346,8 +349,55 @@ def run():
         assert attempt["reason"] == "connect_failure" and attempt["status"] is None
         assert not attempt["possibly_billed"] and log["retries"] == 1
 
+        pool_model, only_a = public + "-pool", public + "-only-a"
+        third = admin("/channels", {"name": public + "-c", "provider": "openai",
+            "base_url": f"http://127.0.0.1:{fixture.server_port}/v1", "key": "fixture-secret",
+            "priority": 20, "weight": 1})
+        for channel_id, model in [(channels[0], "native-a"), (third["id"], "native-c")]:
+            admin("/models", {"model": pool_model, "upstream_model": model,
+                "channel_id": channel_id, "apis": ["chat"], "priority": 20, "weight": 1})
+        admin("/models", {"model": only_a, "upstream_model": "native-a",
+            "channel_id": channels[0], "apis": ["chat"]})
+        scoped = admin("/keys", {"name": pool_model, "models": [only_a, pool_model],
+            "channel_ids": [channels[0], third["id"]]})
+        assert scoped["channel_ids"] == sorted([channels[0], third["id"]])
+        seen = collections.Counter()
+        for index in range(18):
+            status, _, body = http(a, "/v1/chat/completions", scoped["key"],
+                dict(chat(f"pool request {index}"), model=pool_model))
+            assert status == 200 and body["model"] == pool_model
+            seen[Upstream.seen[-1][1]] += 1
+        assert set(seen) == {"native-a", "native-c"}, seen
+        narrow = admin("/keys", {"name": pool_model + "-narrow", "models": [only_a, pool_model],
+            "channel_ids": [third["id"]]})["key"]
+        count = len(Upstream.seen)
+        for index in range(6):
+            status, _, _ = http(a, "/v1/chat/completions", narrow,
+                dict(chat(f"narrow request {index}"), model=pool_model))
+            assert status == 200
+        assert {record[1] for record in Upstream.seen[count:]} == {"native-c"}
+        assert [row["id"] for row in http(a, "/v1/models", narrow)[2]["data"]] == [pool_model]
+        assert admin_http(a, "/keys", auth, {"name": "invalid scope", "models": [pool_model],
+            "channel_ids": ["missing-channel"]})[0] == 400
+
+        draft = {"provider": "opencode_go", "base_url": f"http://127.0.0.1:{fixture.server_port}/inference/go"}
+        expected_models = {"go-chat", "go-response"}
+        before = admin("/channels")
+        query_models = dict(draft, key="fixture-draft-secret")
+        assert admin_http(a, "/channel-models", {"Cookie": auth["Cookie"]}, query_models)[0] == 403
+        assert set(admin("/channel-models", query_models)["models"]) == expected_models
+        assert Upstream.catalog_requests[-1] == ("/inference/go/v1/models", "Bearer fixture-draft-secret")
+        assert admin("/channels") == before
+
         go = admin("/channels", {"name": public + "-go", "provider": "opencode_go",
             "base_url": f"http://127.0.0.1:{fixture.server_port}/inference/go", "key": "fixture-go-secret"})
+        saved_query = dict(draft, channel_id=go["id"])
+        assert set(admin("/channel-models", saved_query)["models"]) == expected_models
+        assert Upstream.catalog_requests[-1] == ("/inference/go/v1/models", "Bearer fixture-go-secret")
+        assert next(channel for channel in admin("/channels") if channel["id"] == go["id"])["catalog"] == []
+        request_count = len(Upstream.catalog_requests)
+        assert admin_http(a, "/channel-models", auth, dict(saved_query, base_url=draft["base_url"] + "/other"))[0] == 400
+        assert len(Upstream.catalog_requests) == request_count
         catalog = admin(f'/channels/{go["id"]}/models/refresh', {})["catalog"]
         assert {item["id"] for item in catalog} == {"go-chat", "go-response"}
         admin("/models", {"model": public + "-go", "upstream_model": "go-chat", "channel_id": go["id"], "apis": ["chat"]})

@@ -1,19 +1,87 @@
 "use client";
 
-import { Activity, BookOpen, CircleGauge, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { useRef, useState } from "react";
-import { useApi, useResource } from "../lib/api";
-import { catalogModels, formatDate, formatMs, formatNumber, label, providerLabels, query } from "../lib/types";
-import type { Channel, Data, Provider } from "../lib/types";
-import { Badge, Button, DeleteDialog, Details, Dialog, Empty, Enabled, ErrorBox, Field, FormActions, Loading, ModelInput, Notice, Panel, PanelLink, Refresh, Table, Toggle, useAction } from "./ui";
+import {
+  Activity,
+  BookOpen,
+  Check,
+  CircleGauge,
+  Code2,
+  Ellipsis,
+  Layers,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  Wand2,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { errorMessage, useApi, useResource } from "../lib/api";
+import {
+  apiLabels,
+  catalogEntries,
+  catalogModels,
+  formatDate,
+  formatMs,
+  formatNumber,
+  label,
+  providerDefaultUrls,
+  providerLabels,
+} from "../lib/types";
+import type { Api, BatchTestItem, Channel, Data, Health, ModelRoute, Provider } from "../lib/types";
+import {
+  Badge,
+  Button,
+  ChannelHealthBadge,
+  DeleteDialog,
+  Details,
+  Drawer,
+  DropdownMenu,
+  Empty,
+  ErrorBox,
+  Field,
+  Input,
+  Loading,
+  Modal,
+  NativeSelect,
+  Notice,
+  Panel,
+  ProgressBar,
+  Refresh,
+  Switch,
+  Tabs,
+  Textarea,
+  cn,
+  useAction,
+} from "./ui";
 
-const providerUrls: Record<Provider, string> = {
-  openai: "https://api.openai.com/v1",
-  deepseek: "https://api.deepseek.com",
-  opencode_go: "https://opencode.ai/inference/go",
+const providerOptions = (Object.entries(providerLabels) as [Provider, string][]).map(([value, label]) => ({
+  value,
+  label,
+}));
+
+type DraftRoute = {
+  id?: string;
+  model: string;
+  upstream_model: string;
+  apis: Api[];
+  enabled: boolean;
+  priority: number | null;
+  weight: number | null;
 };
 
-type ProbeCheck = { ok?: boolean; supported?: boolean; status?: number; elapsed_ms?: number; first_payload_ms?: number; count?: number; error?: string };
+type ProbeCheck = {
+  ok?: boolean;
+  supported?: boolean;
+  status?: number;
+  elapsed_ms?: number;
+  first_payload_ms?: number;
+  count?: number;
+  error?: string;
+};
+
 type ProbeReport = {
   model_listing?: ProbeCheck;
   usage_limit?: ProbeCheck;
@@ -23,189 +91,1515 @@ type ProbeReport = {
 
 function ProbeResults({ result }: { result: ProbeReport }) {
   const checks = [
-    ["模型列表", result.model_listing], ["账号用量限制", result.usage_limit],
-    ["Chat", result.chat?.non_stream], ["Chat 流式响应", result.chat?.stream],
-    ["Responses", result.responses?.non_stream], ["Responses 流式响应", result.responses?.stream],
+    ["模型列表", result.model_listing],
+    ["账号用量限制", result.usage_limit],
+    ["Chat 非流式", result.chat?.non_stream],
+    ["Chat 流式", result.chat?.stream],
+    ["Responses 非流式", result.responses?.non_stream],
+    ["Responses 流式", result.responses?.stream],
   ] as const;
-  return <div className="stack compact-stack">
-    <ul className="diagnostic-list" aria-label="诊断检查">{checks.flatMap(([name, check]) => check ? [<li key={name}>
-      <div><strong>{name}</strong>{check.error && <small>{check.error}</small>}</div>
-      <div className="badge-list">
-        {check.count != null && <Badge>{formatNumber(check.count)} 个模型</Badge>}
-        {check.status != null && <Badge>HTTP {check.status}</Badge>}
-        {check.elapsed_ms != null && <Badge>{formatMs(check.elapsed_ms)}</Badge>}
-        {check.first_payload_ms != null && <Badge>首批数据耗时 {formatMs(check.first_payload_ms)}</Badge>}
-        <Badge tone={check.supported === false ? "neutral" : check.ok ? "good" : "bad"}>{check.supported === false ? "不支持" : check.ok ? "通过" : "失败"}</Badge>
+
+  return (
+    <div className="space-y-3">
+      <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] overflow-hidden">
+        {checks.map(([name, check]) =>
+          check ? (
+            <div key={name} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs bg-[var(--surface)]">
+              <span className="font-medium text-[var(--text)]">{name}</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge tone={check.supported === false ? "neutral" : check.ok ? "good" : "bad"}>
+                  {check.supported === false ? "不支持" : check.ok ? "通过" : "失败"}
+                </Badge>
+                {check.count != null && <Badge>{formatNumber(check.count)} 个模型</Badge>}
+                {check.status != null && <Badge>HTTP {check.status}</Badge>}
+                {check.elapsed_ms != null && <Badge>{formatMs(check.elapsed_ms)}</Badge>}
+                {check.first_payload_ms != null && <Badge>TTFB {formatMs(check.first_payload_ms)}</Badge>}
+              </div>
+              {check.error && <div className="w-full text-[11px] text-[var(--danger)] mt-1">{check.error}</div>}
+            </div>
+          ) : null,
+        )}
       </div>
-    </li>] : [])}</ul>
-    <Details value={result} title="完整诊断结果" />
-  </div>;
+      <Details value={result} title="完整诊断 JSON" />
+    </div>
+  );
 }
 
-function ChannelEditor({ channel, onClose, onSaved }: { channel?: Channel; onClose: () => void; onSaved: () => void }) {
+function useModelDiscovery() {
   const api = useApi();
-  const save = useAction();
-  const test = useAction();
-  const [provider, setProvider] = useState<Provider>(channel?.provider ?? "openai");
-  const [baseUrl, setBaseUrl] = useState(channel?.base_url ?? providerUrls.openai);
-  const [enabled, setEnabled] = useState(channel?.enabled ?? true);
-  const [model, setModel] = useState("");
-  const [result, setResult] = useState<ProbeReport>();
-  const formRef = useRef<HTMLFormElement>(null);
+  const request = useRef<AbortController | undefined>(undefined);
+  const [state, setState] = useState<{ busy?: boolean; models?: string[]; error?: string }>({});
+  useEffect(() => () => request.current?.abort(), []);
 
-  function submit(form: HTMLFormElement, testing: boolean) {
-    const fields = new FormData(form);
-    const key = String(fields.get("key") ?? "").trim();
-    const body = {
-      name: String(fields.get("name")).trim(), provider, base_url: baseUrl.trim(), key: key || undefined, enabled,
-      priority: Number(fields.get("priority")), weight: Number(fields.get("weight")),
-      max_concurrency: Number(fields.get("max_concurrency")), timeout_ms: Number(fields.get("timeout_ms")),
-      connect_timeout_ms: Number(fields.get("connect_timeout_ms")),
-    };
-    if (testing) {
-      setResult(undefined);
-      void test.run(async () => {
-        setResult(await api<ProbeReport>("/channel-tests", { method: "POST", body: { channel: body, model: model.trim() || undefined } }));
+  function reset() {
+    request.current?.abort();
+    setState({});
+  }
+
+  async function fetchModels(
+    connection: { provider: Provider; base_url: string; key?: string },
+    channelId?: string,
+  ): Promise<string[] | undefined> {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setState((prev) => ({ models: prev.models, busy: true }));
+    try {
+      const { models } = await api<{ models: string[] }>("/channel-models", {
+        method: "POST",
+        body: { ...connection, channel_id: channelId },
+        signal: controller.signal,
       });
+      const sorted = catalogModels(models);
+      if (!controller.signal.aborted) setState({ models: sorted });
+      return sorted;
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setState((prev) => ({ models: prev.models, error: errorMessage(err) }));
+      }
+      return undefined;
+    }
+  }
+
+  return { ...state, reset, fetchModels };
+}
+
+function JsonMappingModal({
+  routes,
+  onApply,
+  onClose,
+}: {
+  routes: DraftRoute[];
+  onApply: (next: DraftRoute[]) => void;
+  onClose: () => void;
+}) {
+  const initialMap = useMemo(() => {
+    const obj: Record<string, string> = {};
+    for (const r of routes) {
+      obj[r.model] = r.upstream_model;
+    }
+    return JSON.stringify(obj, null, 2);
+  }, [routes]);
+
+  const [text, setText] = useState(initialMap);
+  const [defaultApis, setDefaultApis] = useState<Api[]>(["chat", "responses"]);
+  const [error, setError] = useState("");
+
+  function handleApply() {
+    setError("");
+    if (defaultApis.length === 0) {
+      setError("请至少选择一种默认 API 协议");
       return;
     }
-    void save.run(async () => {
-      await api(channel ? "/channels/" + encodeURIComponent(channel.id) : "/channels", { method: channel ? "PUT" : "POST", body });
-      onSaved();
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setError("请输入有效的 JSON 对象，格式如 {\"公开模型\": \"上游模型\"}");
+        return;
+      }
+      const existingByPair = new Map(routes.map((r) => [`${r.model}\0${r.upstream_model}`, r]));
+      const next: DraftRoute[] = [];
+      for (const [pub, up] of Object.entries(parsed as Record<string, unknown>)) {
+        const model = pub.trim();
+        const upstream = typeof up === "string" ? up.trim() : "";
+        if (!model || !upstream) {
+          setError(`模型映射条目「${pub}」的值必须为非空字符串`);
+          return;
+        }
+        const prev = existingByPair.get(`${model}\0${upstream}`);
+        next.push(
+          prev ?? {
+            model,
+            upstream_model: upstream,
+            apis: [...defaultApis],
+            enabled: true,
+            priority: null,
+            weight: null,
+          },
+        );
+      }
+      onApply(next);
+      onClose();
+    } catch {
+      setError("JSON 解析失败，请检查语法");
+    }
+  }
+
+  return (
+    <Modal
+      title="JSON 批量模型映射"
+      detail="兼容 new-api 格式：键为客户端请求的公开模型名，值为转发到上游的模型 ID，支持末尾 * 通配。"
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button variant="primary" onClick={handleApply}>
+            应用映射 ({(() => {
+              try {
+                const o = JSON.parse(text);
+                return o && typeof o === "object" && !Array.isArray(o) ? Object.keys(o).length : 0;
+              } catch {
+                return "?";
+              }
+            })()} 条)
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-[var(--text-secondary)] font-medium">新增映射默认 API：</span>
+          <div className="flex items-center gap-1.5">
+            {(["chat", "responses"] as Api[]).map((apiKey) => {
+              const active = defaultApis.includes(apiKey);
+              return (
+                <button
+                  key={apiKey}
+                  type="button"
+                  onClick={() =>
+                    setDefaultApis((prev) =>
+                      prev.includes(apiKey) ? prev.filter((x) => x !== apiKey) : [...prev, apiKey],
+                    )
+                  }
+                  className={cn(
+                    "px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer transition-colors",
+                    active
+                      ? "bg-[var(--primary-soft)] border-[var(--primary-border)] text-[var(--primary)]"
+                      : "bg-[var(--surface-muted)] border-[var(--border)] text-[var(--text-muted)]",
+                  )}
+                >
+                  {apiLabels[apiKey]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <Textarea
+          rows={10}
+          spellCheck={false}
+          className="mono text-xs"
+          placeholder={'{\n  "gpt-4o": "gpt-4o-2024-11-20",\n  "deepseek-*": "deepseek-*"\n}'}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+        <ErrorBox>{error}</ErrorBox>
+      </div>
+    </Modal>
+  );
+}
+
+function CatalogPickerModal({
+  models,
+  existingRoutes,
+  onAdd,
+  onClose,
+}: {
+  models: string[];
+  existingRoutes: DraftRoute[];
+  onAdd: (items: DraftRoute[]) => void;
+  onClose: () => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [prefix, setPrefix] = useState("");
+  const [apis, setApis] = useState<Api[]>(["chat", "responses"]);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+
+  const existingUpstreams = useMemo(() => new Set(existingRoutes.map((r) => r.upstream_model)), [existingRoutes]);
+  const term = search.trim().toLowerCase();
+  const filtered = models.filter((m) => m.toLowerCase().includes(term));
+
+  function toggle(m: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(m)) next.delete(m);
+      else next.add(m);
+      return next;
     });
   }
 
-  return <Dialog title={channel ? "编辑渠道" : "添加渠道"} onClose={onClose}>
-    <form ref={formRef} className="stack" onSubmit={(event) => { event.preventDefault(); submit(event.currentTarget, false); }}>
-      <div className="form-grid">
-        <Field label="名称"><input name="name" defaultValue={channel?.name} required placeholder="例如 OpenAI 生产环境" /></Field>
-        <Field label="提供商"><select value={provider} onChange={(event) => {
-          const next = event.target.value as Provider;
-          if (baseUrl === providerUrls[provider]) setBaseUrl(providerUrls[next]);
-          setProvider(next);
-        }}>{Object.entries(providerLabels).map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></Field>
+  function selectAllFiltered() {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const m of filtered) next.add(m);
+      return next;
+    });
+  }
+
+  function apply() {
+    if (apis.length === 0) return;
+    const items: DraftRoute[] = [...selected].map((up) => ({
+      model: prefix ? `${prefix}${up}` : up,
+      upstream_model: up,
+      apis: [...apis],
+      enabled: true,
+      priority: null,
+      weight: null,
+    }));
+    onAdd(items);
+    onClose();
+  }
+
+  return (
+    <Modal
+      title="从上游目录批量添加模型"
+      detail={`共发现 ${models.length} 个模型，勾选后可统一设置公开模型前缀与协议。`}
+      maxWidth="max-w-xl"
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button variant="primary" disabled={selected.size === 0 || apis.length === 0} onClick={apply}>
+            导入 {selected.size} 个模型
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <Input
+            icon={<Search className="h-3.5 w-3.5" />}
+            placeholder="筛选模型名…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <Input
+            placeholder="公开模型前缀（可选，如 openai/）"
+            value={prefix}
+            onChange={(e) => setPrefix(e.target.value)}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[var(--text-muted)]">协议：</span>
+            {(["chat", "responses"] as Api[]).map((apiKey) => {
+              const active = apis.includes(apiKey);
+              return (
+                <button
+                  key={apiKey}
+                  type="button"
+                  onClick={() =>
+                    setApis((prev) =>
+                      prev.includes(apiKey) ? prev.filter((x) => x !== apiKey) : [...prev, apiKey],
+                    )
+                  }
+                  className={cn(
+                    "px-2 py-0.5 rounded border text-xs font-medium cursor-pointer",
+                    active
+                      ? "bg-[var(--primary-soft)] border-[var(--primary-border)] text-[var(--primary)]"
+                      : "bg-[var(--surface-muted)] border-[var(--border)] text-[var(--text-muted)]",
+                  )}
+                >
+                  {apiLabels[apiKey]}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={selectAllFiltered} className="text-[var(--primary)] hover:underline cursor-pointer">
+              全选当前 ({filtered.length})
+            </button>
+            <button type="button" onClick={() => setSelected(new Set())} className="text-[var(--text-muted)] hover:underline cursor-pointer">
+              清空
+            </button>
+          </div>
+        </div>
+        <div className="max-h-64 overflow-y-auto rounded-xl border border-[var(--border)] divide-y divide-[var(--border)]">
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">没有匹配的模型</div>
+          ) : (
+            filtered.map((m) => {
+              const checked = selected.has(m);
+              const exists = existingUpstreams.has(m);
+              return (
+                <label
+                  key={m}
+                  className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-[var(--surface-hover)] cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggle(m)}
+                      className="rounded border-[var(--border-strong)] accent-[var(--primary)]"
+                    />
+                    <code className="mono text-[var(--text)] truncate">{m}</code>
+                  </span>
+                  {exists && <Badge tone="neutral">已存在路由</Badge>}
+                </label>
+              );
+            })
+          )}
+        </div>
       </div>
-      <Field label="基础 URL"><input type="url" value={baseUrl} required onChange={(event) => setBaseUrl(event.target.value)} /></Field>
-      <Field label="上游 API 密钥" hint={channel?.has_key ? "留空以保留已保存的密钥。如需测试当前表单，请输入密钥。" : undefined}><input name="key" type="password" required={!channel?.has_key} autoComplete="new-password" placeholder={channel?.has_key ? "已配置密钥" : "请输入上游密钥"} /></Field>
-      <div className="form-grid">
-        <Field label="优先级"><input name="priority" type="number" required defaultValue={channel?.priority ?? 0} /></Field>
-        <Field label="权重"><input name="weight" type="number" required min={1} defaultValue={channel?.weight ?? 1} /></Field>
-        <Field label="最大并发请求数"><input name="max_concurrency" type="number" required min={1} defaultValue={channel?.max_concurrency ?? 32} /></Field>
-        <Field label="请求超时（毫秒）"><input name="timeout_ms" type="number" required min={1} defaultValue={channel?.timeout_ms ?? 180000} /></Field>
-        <Field label="连接超时（毫秒）"><input name="connect_timeout_ms" type="number" required min={1} defaultValue={channel?.connect_timeout_ms ?? 5000} /></Field>
-        <Field label="诊断模型（可选）"><ModelInput value={model} onChange={setModel} choices={catalogModels(channel?.catalog ?? [])} /></Field>
-      </div>
-      <Toggle label="启用" checked={enabled} onChange={setEnabled} />
-      <ErrorBox>{save.error || test.error}</ErrorBox>
-      {result && <ProbeResults result={result} />}
-      <FormActions>
-        <Button disabled={save.busy || test.busy} onClick={() => { const form = formRef.current; if (form?.reportValidity()) submit(form, true); }}><Activity />{test.busy ? "正在测试…" : "测试当前配置"}</Button>
-        <div className="action-spacer" />
-        <Button onClick={onClose}>取消</Button><Button variant="primary" type="submit" disabled={save.busy || test.busy}>{save.busy ? "正在保存…" : "保存渠道"}</Button>
-      </FormActions>
-    </form>
-  </Dialog>;
+    </Modal>
+  );
 }
 
-function ChannelTest({ channel, onClose }: { channel: Channel; onClose: () => void }) {
+function ChannelEditor({
+  channel,
+  routes,
+  initialTab = "connection",
+  onClose,
+  onSaved,
+}: {
+  channel?: Channel;
+  routes: ModelRoute[];
+  initialTab?: "connection" | "mapping" | "probe";
+  onClose: () => void;
+  onSaved: (saved: Channel) => void;
+}) {
   const api = useApi();
-  const action = useAction();
-  const [model, setModel] = useState("");
-  const [result, setResult] = useState<ProbeReport>();
-  return <Dialog title={`测试 ${channel.name}`} onClose={onClose}>
-    <form className="stack" onSubmit={(event) => {
-      event.preventDefault();
-      setResult(undefined);
-      void action.run(async () => setResult(await api<ProbeReport>("/channel-tests", {
-        method: "POST", body: { channel_id: channel.id, model: model.trim() || undefined },
-      })));
-    }}>
-      <Field label="模型（可选）"><ModelInput value={model} onChange={setModel} choices={catalogModels(channel.catalog)} /></Field>
-      <ErrorBox>{action.error}</ErrorBox>
-      {result && <ProbeResults result={result} />}
-      <FormActions><Button onClick={onClose}>关闭</Button><Button variant="primary" type="submit" disabled={action.busy}><Activity />{action.busy ? "正在测试…" : "运行测试"}</Button></FormActions>
-    </form>
-  </Dialog>;
+  const saveAction = useAction();
+  const testAction = useAction();
+  const discovery = useModelDiscovery();
+
+  const [tab, setTab] = useState<string>(initialTab);
+  const [name, setName] = useState(channel?.name ?? "");
+  const [provider, setProvider] = useState<Provider>(channel?.provider ?? "openai");
+  const [baseUrl, setBaseUrl] = useState(channel?.base_url ?? providerDefaultUrls.openai);
+  const [key, setKey] = useState("");
+  const [enabled, setEnabled] = useState(channel?.enabled ?? true);
+  const [priority, setPriority] = useState(channel?.priority ?? 0);
+  const [weight, setWeight] = useState(channel?.weight ?? 1);
+  const [maxConcurrency, setMaxConcurrency] = useState(channel?.max_concurrency ?? 32);
+  const [timeoutMs, setTimeoutMs] = useState(channel?.timeout_ms ?? 180000);
+  const [connectTimeoutMs, setConnectTimeoutMs] = useState(channel?.connect_timeout_ms ?? 5000);
+
+  const [draftRoutes, setDraftRoutes] = useState<DraftRoute[]>(() =>
+    routes.map((r) => ({
+      id: r.id,
+      model: r.model,
+      upstream_model: r.upstream_model,
+      apis: [...r.apis],
+      enabled: r.enabled,
+      priority: r.priority,
+      weight: r.weight,
+    })),
+  );
+  const [routesDirty, setRoutesDirty] = useState(false);
+  const [routeSearch, setRouteSearch] = useState("");
+  const [jsonModal, setJsonModal] = useState(false);
+  const [pickerModal, setPickerModal] = useState(false);
+
+  const [probeModel, setProbeModel] = useState("");
+  const [probeResult, setProbeResult] = useState<ProbeReport>();
+  const [saveVerified, setSaveVerified] = useState(true);
+
+  const busy = saveAction.busy || testAction.busy;
+  const sameAccount = channel?.provider === provider && channel?.base_url === baseUrl.trim() && !key.trim();
+  const availableModels = discovery.models ?? (sameAccount ? catalogModels(channel?.catalog ?? []) : []);
+
+  function handleProviderChange(nextProvider: Provider) {
+    if (baseUrl.trim() === providerDefaultUrls[provider]) {
+      setBaseUrl(providerDefaultUrls[nextProvider]);
+    }
+    setProvider(nextProvider);
+    discovery.reset();
+    setProbeResult(undefined);
+  }
+
+  function updateRoutes(updater: (prev: DraftRoute[]) => DraftRoute[]) {
+    setDraftRoutes((prev) => updater(prev));
+    setRoutesDirty(true);
+  }
+
+  async function handleFetchModels() {
+    const conn = { provider, base_url: baseUrl.trim(), key: key.trim() || undefined };
+    if (!conn.base_url) return;
+    if (channel && sameAccount) {
+      await saveAction.run(async () => {
+        const refreshed = await api<Channel>(`/channels/${encodeURIComponent(channel.id)}/models/refresh`, {
+          method: "POST",
+        });
+        toast.success(`已刷新并保存 ${catalogModels(refreshed.catalog).length} 个上游模型`);
+      });
+    }
+    const models = await discovery.fetchModels(conn, channel?.id);
+    if (models && !channel) {
+      toast.success(`已获取 ${models.length} 个上游模型`);
+    }
+  }
+
+  async function handleProbe() {
+    setProbeResult(undefined);
+    await testAction.run(async () => {
+      const targetModel = probeModel.trim() || undefined;
+      if (!key.trim() && channel && sameAccount) {
+        const res = await api<ProbeReport>("/channel-tests", {
+          method: "POST",
+          body: {
+            channel_id: channel.id,
+            model: targetModel,
+            save_verified: saveVerified,
+          },
+        });
+        setProbeResult(res);
+        return;
+      }
+      if (!key.trim()) {
+        throw new Error("请输入上游 API 密钥以测试修改后的配置。");
+      }
+      const res = await api<ProbeReport>("/channel-tests", {
+        method: "POST",
+        body: {
+          channel: {
+            name: name.trim() || "Test Channel",
+            provider,
+            base_url: baseUrl.trim(),
+            key: key.trim(),
+            enabled,
+            priority,
+            weight,
+            max_concurrency: maxConcurrency,
+            timeout_ms: timeoutMs,
+            connect_timeout_ms: connectTimeoutMs,
+          },
+          model: targetModel,
+        },
+      });
+      setProbeResult(res);
+    });
+  }
+
+  async function handleSave() {
+    if (!name.trim()) {
+      saveAction.setError("请输入渠道名称");
+      setTab("connection");
+      return;
+    }
+    if (!baseUrl.trim()) {
+      saveAction.setError("请输入基础 URL");
+      setTab("connection");
+      return;
+    }
+    if (!channel && !key.trim()) {
+      saveAction.setError("请输入上游 API 密钥");
+      setTab("connection");
+      return;
+    }
+    for (const r of draftRoutes) {
+      if (!r.model.trim() || !r.upstream_model.trim() || r.apis.length === 0) {
+        saveAction.setError("请完善模型映射中的公开模型名、上游模型 ID 与 API 协议");
+        setTab("mapping");
+        return;
+      }
+    }
+
+    await saveAction.run(async () => {
+      const saved = await api<Channel>(channel ? `/channels/${encodeURIComponent(channel.id)}` : "/channels", {
+        method: channel ? "PUT" : "POST",
+        body: {
+          name: name.trim(),
+          provider,
+          base_url: baseUrl.trim(),
+          key: key.trim() || undefined,
+          enabled,
+          priority,
+          weight,
+          max_concurrency: maxConcurrency,
+          timeout_ms: timeoutMs,
+          connect_timeout_ms: connectTimeoutMs,
+        },
+      });
+      if (routesDirty || (!channel && draftRoutes.length > 0)) {
+        await api(`/channels/${encodeURIComponent(saved.id)}/routes`, {
+          method: "PUT",
+          body: {
+            routes: draftRoutes.map((r) => ({
+              id: r.id,
+              model: r.model.trim(),
+              upstream_model: r.upstream_model.trim(),
+              apis: r.apis,
+              enabled: r.enabled,
+              priority: r.priority,
+              weight: r.weight,
+            })),
+          },
+        });
+      }
+      toast.success(channel ? "渠道与模型映射已保存" : "渠道已创建");
+      onSaved(saved);
+    });
+  }
+
+  function addPassthroughAll() {
+    if (draftRoutes.some((r) => r.model === "*" && r.upstream_model === "*")) {
+      toast.info("已存在全量透传规则 (* → *)");
+      return;
+    }
+    updateRoutes((prev) => [
+      {
+        model: "*",
+        upstream_model: "*",
+        apis: ["chat", "responses"],
+        enabled: true,
+        priority: null,
+        weight: null,
+      },
+      ...prev,
+    ]);
+    toast.success("已添加全量透传规则 * → *");
+  }
+
+  const filteredRoutes = draftRoutes.filter((r) => {
+    const t = routeSearch.trim().toLowerCase();
+    if (!t) return true;
+    return r.model.toLowerCase().includes(t) || r.upstream_model.toLowerCase().includes(t);
+  });
+
+  return (
+    <>
+      <Drawer
+        title={channel ? `编辑渠道 · ${channel.name}` : "添加上游渠道"}
+        subtitle={channel ? `${providerLabels[channel.provider]} · ${channel.base_url}` : "配置连接、调度权重与模型映射"}
+        widthClass="max-w-3xl"
+        onClose={() => {
+          if (!busy) onClose();
+        }}
+        footer={
+          <>
+            <Button variant="outline" disabled={busy} onClick={onClose}>
+              取消
+            </Button>
+            <Button variant="primary" loading={saveAction.busy} disabled={testAction.busy} onClick={() => void handleSave()}>
+              {routesDirty || !channel ? "保存渠道与映射" : "保存渠道"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Tabs
+            activeKey={tab}
+            onChange={setTab}
+            items={[
+              { key: "connection", label: "连接与调度" },
+              {
+                key: "mapping",
+                label: "模型与映射",
+                badge: <Badge tone="primary">{draftRoutes.length}</Badge>,
+              },
+              { key: "probe", label: "连接诊断" },
+            ]}
+          />
+
+          <ErrorBox>{saveAction.error}</ErrorBox>
+
+          {tab === "connection" && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <Field label="渠道名称" required>
+                  <Input
+                    placeholder="例如 OpenAI 主账号"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field label="提供商" required>
+                  <NativeSelect
+                    value={provider}
+                    options={providerOptions}
+                    onChange={(v) => handleProviderChange(v as Provider)}
+                    disabled={busy}
+                  />
+                </Field>
+              </div>
+
+              <Field label="基础 URL" required hint="例如 https://api.openai.com/v1 或 https://api.deepseek.com">
+                <Input
+                  inputMode="url"
+                  spellCheck={false}
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  disabled={busy}
+                />
+              </Field>
+
+              <Field
+                label="上游 API 密钥"
+                required={!channel?.has_key}
+                hint={channel?.has_key ? "留空则保留已保存的密钥。" : undefined}
+              >
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={channel?.has_key ? "已配置密钥（留空保持不变）" : "sk-..."}
+                  value={key}
+                  onChange={(e) => setKey(e.target.value)}
+                  disabled={busy}
+                />
+              </Field>
+
+              <div className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 px-4 py-3">
+                <div>
+                  <div className="text-xs font-medium text-[var(--text)]">启用此渠道</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">停用后网关将立即停止向此渠道分发流量</div>
+                </div>
+                <Switch checked={enabled} onChange={setEnabled} disabled={busy} aria-label="启用渠道" />
+              </div>
+
+              <div className="pt-2 border-t border-[var(--border)]">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-3">
+                  调度与超时参数
+                </h4>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  <Field label="优先级 (越大越优先)">
+                    <Input
+                      type="number"
+                      value={priority}
+                      onChange={(e) => setPriority(Number(e.target.value) || 0)}
+                      disabled={busy}
+                    />
+                  </Field>
+                  <Field label="加权轮询权重">
+                    <Input
+                      type="number"
+                      min={1}
+                      value={weight}
+                      onChange={(e) => setWeight(Math.max(1, Number(e.target.value) || 1))}
+                      disabled={busy}
+                    />
+                  </Field>
+                  <Field label="最大并发数">
+                    <Input
+                      type="number"
+                      min={1}
+                      value={maxConcurrency}
+                      onChange={(e) => setMaxConcurrency(Math.max(1, Number(e.target.value) || 1))}
+                      disabled={busy}
+                    />
+                  </Field>
+                  <Field label="请求超时 (ms)">
+                    <Input
+                      type="number"
+                      min={1}
+                      value={timeoutMs}
+                      onChange={(e) => setTimeoutMs(Math.max(1, Number(e.target.value) || 180000))}
+                      disabled={busy}
+                    />
+                  </Field>
+                  <Field label="连接超时 (ms)">
+                    <Input
+                      type="number"
+                      min={1}
+                      value={connectTimeoutMs}
+                      onChange={(e) => setConnectTimeoutMs(Math.max(1, Number(e.target.value) || 5000))}
+                      disabled={busy}
+                    />
+                  </Field>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "mapping" && (
+            <div className="space-y-3.5">
+              {/* Quick Actions Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={discovery.busy}
+                    icon={<RefreshCw className="h-3 w-3" />}
+                    onClick={() => void handleFetchModels()}
+                  >
+                    拉取上游模型
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={availableModels.length === 0}
+                    icon={<Layers className="h-3 w-3" />}
+                    onClick={() => setPickerModal(true)}
+                  >
+                    批量勾选 ({availableModels.length})
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    icon={<Code2 className="h-3 w-3" />}
+                    onClick={() => setJsonModal(true)}
+                  >
+                    JSON 导入/编辑
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    icon={<Wand2 className="h-3 w-3" />}
+                    onClick={addPassthroughAll}
+                  >
+                    全量透传 (* → *)
+                  </Button>
+                </div>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  icon={<Plus className="h-3 w-3" />}
+                  onClick={() =>
+                    updateRoutes((prev) => [
+                      ...prev,
+                      {
+                        model: "",
+                        upstream_model: "",
+                        apis: ["chat", "responses"],
+                        enabled: true,
+                        priority: null,
+                        weight: null,
+                      },
+                    ])
+                  }
+                >
+                  添加一行
+                </Button>
+              </div>
+
+              <ErrorBox>{discovery.error}</ErrorBox>
+
+              <div className="flex items-center justify-between gap-2">
+                <Input
+                  icon={<Search className="h-3.5 w-3.5" />}
+                  placeholder="搜索公开模型或上游模型…"
+                  value={routeSearch}
+                  onChange={(e) => setRouteSearch(e.target.value)}
+                  className="max-w-xs h-8 text-xs"
+                />
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  共 {draftRoutes.length} 条映射 {routesDirty ? "· 未保存" : ""}
+                </span>
+              </div>
+
+              {filteredRoutes.length === 0 ? (
+                <Empty
+                  title={draftRoutes.length ? "没有匹配的模型映射" : "尚未配置模型映射"}
+                  description="可点击上方「拉取上游模型」后批量勾选，或点击「全量透传」直接转发所有模型。"
+                />
+              ) : (
+                <div className="rounded-xl border border-[var(--border)] overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="bg-[var(--surface-muted)]/70 text-[var(--text-muted)]">
+                        <tr>
+                          <th className="px-3 py-2 text-left font-medium">公开模型名称</th>
+                          <th className="px-3 py-2 text-left font-medium">上游模型 ID</th>
+                          <th className="px-3 py-2 text-left font-medium">协议</th>
+                          <th className="px-3 py-2 text-center font-medium">启用</th>
+                          <th className="px-3 py-2 text-right font-medium">删除</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border)]">
+                        {filteredRoutes.map((route) => {
+                          const realIndex = draftRoutes.indexOf(route);
+                          return (
+                            <tr key={route.id ?? `draft-${realIndex}`} className="hover:bg-[var(--surface-hover)]">
+                              <td className="px-2.5 py-2">
+                                <input
+                                  value={route.model}
+                                  placeholder="如 gpt-4o 或 *"
+                                  onChange={(e) =>
+                                    updateRoutes((prev) =>
+                                      prev.map((item, i) => (i === realIndex ? { ...item, model: e.target.value } : item)),
+                                    )
+                                  }
+                                  className="h-7 w-full min-w-[130px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-xs text-[var(--text)] focus:border-[var(--primary)] focus:outline-none"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <input
+                                  list="channel-catalog-models"
+                                  value={route.upstream_model}
+                                  placeholder="上游真实 ID"
+                                  onChange={(e) =>
+                                    updateRoutes((prev) =>
+                                      prev.map((item, i) =>
+                                        i === realIndex ? { ...item, upstream_model: e.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  className="mono h-7 w-full min-w-[130px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-xs text-[var(--text)] focus:border-[var(--primary)] focus:outline-none"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <div className="flex items-center gap-1">
+                                  {(["chat", "responses"] as Api[]).map((apiKey) => {
+                                    const active = route.apis.includes(apiKey);
+                                    return (
+                                      <button
+                                        key={apiKey}
+                                        type="button"
+                                        onClick={() =>
+                                          updateRoutes((prev) =>
+                                            prev.map((item, i) => {
+                                              if (i !== realIndex) return item;
+                                              const nextApis = active
+                                                ? item.apis.filter((a) => a !== apiKey)
+                                                : [...item.apis, apiKey];
+                                              return { ...item, apis: nextApis.length ? nextApis : item.apis };
+                                            }),
+                                          )
+                                        }
+                                        className={cn(
+                                          "px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer",
+                                          active
+                                            ? "bg-[var(--primary-soft)] border-[var(--primary-border)] text-[var(--primary)]"
+                                            : "bg-[var(--surface-muted)] border-[var(--border)] text-[var(--text-muted)]",
+                                        )}
+                                      >
+                                        {apiKey === "chat" ? "Chat" : "Resp"}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 text-center">
+                                <Switch
+                                  checked={route.enabled}
+                                  onChange={(checked) =>
+                                    updateRoutes((prev) =>
+                                      prev.map((item, i) => (i === realIndex ? { ...item, enabled: checked } : item)),
+                                    )
+                                  }
+                                  aria-label={`启用 ${route.model}`}
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 text-right">
+                                <button
+                                  type="button"
+                                  aria-label="删除映射"
+                                  onClick={() => updateRoutes((prev) => prev.filter((_, i) => i !== realIndex))}
+                                  className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <datalist id="channel-catalog-models">
+                    {availableModels.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                </div>
+              )}
+
+              <p className="text-[11px] text-[var(--text-muted)]">
+                提示：当公开模型名与上游模型 ID 均以 <code className="mono">*</code> 结尾时，网关会自动保留匹配到的后缀转发给上游。
+              </p>
+            </div>
+          )}
+
+          {tab === "probe" && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-end gap-2">
+                <Field label="诊断模型（可选）" className="flex-1 min-w-[220px]">
+                  <Input
+                    list="probe-catalog-models"
+                    placeholder="选择已获取模型或直接输入模型 ID"
+                    value={probeModel}
+                    onChange={(e) => {
+                      setProbeModel(e.target.value);
+                      setProbeResult(undefined);
+                    }}
+                  />
+                  <datalist id="probe-catalog-models">
+                    {availableModels.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                </Field>
+                <Button
+                  variant="outline"
+                  loading={discovery.busy}
+                  icon={<RefreshCw className="h-3.5 w-3.5" />}
+                  onClick={() => void handleFetchModels()}
+                >
+                  获取模型
+                </Button>
+                <Button
+                  variant="primary"
+                  loading={testAction.busy}
+                  icon={<Activity className="h-3.5 w-3.5" />}
+                  onClick={() => void handleProbe()}
+                >
+                  运行诊断
+                </Button>
+              </div>
+
+              {provider === "opencode_go" && channel && (
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={saveVerified}
+                    onChange={(e) => setSaveVerified(e.target.checked)}
+                    className="accent-[var(--primary)]"
+                  />
+                  <span>若 Chat / Responses 探测成功，自动将该模型标记为已验证转换（verified_conversions）</span>
+                </label>
+              )}
+
+              <ErrorBox>{discovery.error || testAction.error}</ErrorBox>
+              {probeResult && <ProbeResults result={probeResult} />}
+            </div>
+          )}
+        </div>
+      </Drawer>
+
+      {jsonModal && (
+        <JsonMappingModal
+          routes={draftRoutes}
+          onApply={(next) => {
+            setDraftRoutes(next);
+            setRoutesDirty(true);
+            toast.success(`已载入 ${next.length} 条映射，请点击保存生效`);
+          }}
+          onClose={() => setJsonModal(false)}
+        />
+      )}
+
+      {pickerModal && (
+        <CatalogPickerModal
+          models={availableModels}
+          existingRoutes={draftRoutes}
+          onAdd={(items) => {
+            updateRoutes((prev) => {
+              const seen = new Set(prev.map((r) => `${r.model}\0${r.upstream_model}`));
+              const additions = items.filter((item) => !seen.has(`${item.model}\0${item.upstream_model}`));
+              return [...prev, ...additions];
+            });
+          }}
+          onClose={() => setPickerModal(false)}
+        />
+      )}
+    </>
+  );
 }
 
-function ChannelCatalog({ channel, onClose, onRefresh }: { channel: Channel; onClose: () => void; onRefresh: () => void }) {
+function ChannelCatalog({
+  channel,
+  onClose,
+  onRefresh,
+}: {
+  channel: Channel;
+  onClose: () => void;
+  onRefresh: () => void;
+}) {
   const api = useApi();
   const action = useAction();
   const [search, setSearch] = useState("");
-  const [refreshed, setRefreshed] = useState(false);
-  const models = catalogModels(channel.catalog);
-  const matches = models.filter((model) => model.toLowerCase().includes(search.trim().toLowerCase()));
-  return <Dialog title={`${channel.name} 的模型目录`} detail={`已发现 ${models.length} 个模型`} onClose={onClose}>
-    <div className="stack">
-      <div className="inline-filter"><input type="search" aria-label="筛选已发现的模型" placeholder="筛选模型" value={search} onChange={(event) => setSearch(event.target.value)} /><Button disabled={action.busy} onClick={() => void action.run(async () => {
-        setRefreshed(false);
-        await api("/channels/" + encodeURIComponent(channel.id) + "/models/refresh", { method: "POST" });
-        onRefresh();
-        setRefreshed(true);
-      })}><RefreshCw className={action.busy ? "spin" : ""} />{action.busy ? "正在查询…" : "刷新目录"}</Button></div>
-      <ErrorBox>{action.error}</ErrorBox><Notice>{refreshed ? "模型目录已刷新。" : undefined}</Notice>
-      {matches.length ? <ul className="catalog-list">{matches.map((model) => <li key={model}><code>{model}</code><PanelLink href={query("/models", { channel: channel.id, upstream: model })}>添加路由</PanelLink></li>)}</ul> : <Empty title={models.length ? "没有匹配的模型" : "尚未发现模型"} />}
-    </div>
-  </Dialog>;
+  const [refreshed, setRefreshed] = useState<Channel>();
+
+  const currentChannel = refreshed ?? channel;
+  const entries = catalogEntries(currentChannel.catalog);
+  const matches = entries.filter((e) => e.id.toLowerCase().includes(search.trim().toLowerCase()));
+
+  async function toggleGoConversion(modelId: string, apiKey: "chat-completions" | "responses", current: boolean) {
+    await action.run(async () => {
+      const target = entries.find((e) => e.id === modelId);
+      const nextConv = { ...(target?.verified_conversions ?? {}), [apiKey]: !current };
+      const updated = await api<Channel>(`/channels/${encodeURIComponent(channel.id)}/catalog/verify`, {
+        method: "POST",
+        body: { model: modelId, verified_conversions: nextConv },
+      });
+      setRefreshed(updated);
+      onRefresh();
+      toast.success(`已更新 ${modelId} 的 ${apiKey} 转换权限`);
+    });
+  }
+
+  return (
+    <Drawer
+      title={`${channel.name} · 模型目录`}
+      subtitle={`共发现 ${entries.length} 个模型`}
+      widthClass="max-w-2xl"
+      onClose={onClose}
+      extra={
+        <Button
+          variant="outline"
+          size="xs"
+          loading={action.busy}
+          icon={<RefreshCw className="h-3.5 w-3.5" />}
+          onClick={() =>
+            void action.run(async () => {
+              const updated = await api<Channel>(`/channels/${encodeURIComponent(channel.id)}/models/refresh`, {
+                method: "POST",
+              });
+              setRefreshed(updated);
+              onRefresh();
+              toast.success("模型目录已刷新");
+            })
+          }
+        >
+          刷新目录
+        </Button>
+      }
+    >
+      <div className="space-y-3">
+        <Input
+          icon={<Search className="h-3.5 w-3.5" />}
+          placeholder="搜索目录模型 ID…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <ErrorBox>{action.error}</ErrorBox>
+        {matches.length === 0 ? (
+          <Empty title={entries.length ? "没有匹配的模型" : "尚未发现模型，请点击右上角刷新目录"} />
+        ) : (
+          <div className="rounded-xl border border-[var(--border)] divide-y divide-[var(--border)] overflow-hidden">
+            {matches.map((entry) => {
+              const isGo = currentChannel.provider === "opencode_go";
+              const chatNative = Boolean(entry.api && typeof entry.api["chat-completions"] === "object");
+              const respNative = Boolean(entry.api && typeof entry.api["responses"] === "object");
+              const chatConv = entry.verified_conversions?.["chat-completions"] === true;
+              const respConv = entry.verified_conversions?.["responses"] === true;
+
+              return (
+                <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs hover:bg-[var(--surface-hover)]">
+                  <div className="min-w-0">
+                    <code className="mono font-medium text-[var(--text)] break-all">{entry.id}</code>
+                    {entry.type && <span className="ml-2 text-[11px] text-[var(--text-muted)]">{entry.type}</span>}
+                  </div>
+                  {isGo && (
+                    <div className="flex items-center gap-1.5">
+                      {chatNative ? (
+                        <Badge tone="good">Chat 原生</Badge>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void toggleGoConversion(entry.id, "chat-completions", chatConv)}
+                          className={cn(
+                            "px-2 py-0.5 rounded border text-[11px] cursor-pointer",
+                            chatConv
+                              ? "bg-[var(--primary-soft)] border-[var(--primary-border)] text-[var(--primary)]"
+                              : "bg-[var(--surface-muted)] border-[var(--border)] text-[var(--text-muted)]",
+                          )}
+                        >
+                          {chatConv ? "✓ Chat 转换" : "+ 启用 Chat 转换"}
+                        </button>
+                      )}
+                      {respNative ? (
+                        <Badge tone="good">Responses 原生</Badge>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void toggleGoConversion(entry.id, "responses", respConv)}
+                          className={cn(
+                            "px-2 py-0.5 rounded border text-[11px] cursor-pointer",
+                            respConv
+                              ? "bg-[var(--primary-soft)] border-[var(--primary-border)] text-[var(--primary)]"
+                              : "bg-[var(--surface-muted)] border-[var(--border)] text-[var(--text-muted)]",
+                          )}
+                        >
+                          {respConv ? "✓ Resp 转换" : "+ 启用 Resp 转换"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </Drawer>
+  );
 }
 
 function ChannelUsage({ channel, onClose }: { channel: Channel; onClose: () => void }) {
-  const resource = useResource<Data & { usage?: Record<string, { status?: string; percent?: number; resetsAt?: number | string }> }>("/channels/" + encodeURIComponent(channel.id) + "/usage-limit");
-  return <Dialog title={`${channel.name} 的用量限制`} onClose={onClose}>
-    <ErrorBox>{resource.error}</ErrorBox>{resource.loading && <Loading />}
-    {resource.data && <div className="stack">
-      {resource.data.usage && <dl className="data-grid">{Object.entries(resource.data.usage).map(([period, window]) => <div key={period}>
-        <dt>{period === "rolling" ? "滚动窗口" : label(period)}</dt><dd>{typeof window.percent === "number" ? formatNumber(window.percent) + "%" : window.status === "ok" ? "正常" : window.status ?? "–"}</dd>
-        {window.resetsAt != null && <small className="muted">重置时间 {formatDate(window.resetsAt)}</small>}
-      </div>)}</dl>}
-      <Details value={resource.data} title="上游账号用量限制详情" />
-    </div>}
-    <FormActions><Button onClick={onClose}>关闭</Button><Refresh loading={resource.loading} onClick={resource.refresh} /></FormActions>
-  </Dialog>;
+  const resource = useResource<
+    Data & { usage?: Record<string, { status?: string; percent?: number; resetsAt?: number | string }> }
+  >(`/channels/${encodeURIComponent(channel.id)}/usage-limit`);
+
+  return (
+    <Modal
+      title={`${channel.name} · 账号用量限制`}
+      onClose={onClose}
+      footer={
+        <>
+          <Refresh loading={resource.loading} onClick={resource.refresh} />
+          <Button variant="primary" onClick={onClose}>
+            关闭
+          </Button>
+        </>
+      }
+    >
+      <ErrorBox>{resource.error}</ErrorBox>
+      {resource.loading && <Loading />}
+      {resource.data && (
+        <div className="space-y-3">
+          {resource.data.usage && (
+            <div className="space-y-2.5">
+              {Object.entries(resource.data.usage).map(([period, win]) => (
+                <div key={period} className="rounded-xl border border-[var(--border)] p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[var(--text)]">
+                      {period === "rolling" ? "滚动窗口" : label(period)}
+                    </span>
+                    <span className="tabular-nums font-semibold">
+                      {typeof win.percent === "number"
+                        ? `${formatNumber(win.percent)}%`
+                        : win.status === "ok"
+                          ? "正常"
+                          : (win.status ?? "–")}
+                    </span>
+                  </div>
+                  {typeof win.percent === "number" && (
+                    <ProgressBar
+                      value={win.percent}
+                      tone={win.percent > 85 ? "bad" : win.percent > 60 ? "warn" : "primary"}
+                    />
+                  )}
+                  {win.resetsAt != null && (
+                    <div className="text-[11px] text-[var(--text-muted)]">重置时间：{formatDate(win.resetsAt)}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <Details value={resource.data} title="上游用量接口返回详情" />
+        </div>
+      )}
+    </Modal>
+  );
 }
 
-type ChannelDialog = { kind: "create" } | { kind: "edit" | "delete" | "catalog" | "test" | "usage"; id: string };
+type ChannelDialog =
+  | { kind: "create"; initialTab?: "connection" | "mapping" | "probe" }
+  | { kind: "edit" | "delete" | "catalog" | "usage"; id: string; initialTab?: "connection" | "mapping" | "probe" };
 
 export function Channels() {
   const api = useApi();
   const resource = useResource<Channel[]>("/channels");
+  const routesResource = useResource<ModelRoute[]>("/models");
+  const healthResource = useResource<Health>("/health");
+  const batchAction = useAction();
+  const resetAction = useAction();
+
   const [dialog, setDialog] = useState<ChannelDialog>();
   const [search, setSearch] = useState("");
-  const [notice, setNotice] = useState("");
-  const channels = resource.data ?? [];
-  const term = search.trim().toLowerCase();
-  const filtered = channels.filter((channel) => [channel.name, providerLabels[channel.provider], channel.base_url].some((field) => field.toLowerCase().includes(term)));
-  const selected = dialog && "id" in dialog ? channels.find((channel) => channel.id === dialog.id) : undefined;
-  const close = () => setDialog(undefined);
-  const add = () => setDialog({ kind: "create" });
+  const [cascadeDelete, setCascadeDelete] = useState(true);
+  const [batchResults, setBatchResults] = useState<Record<string, BatchTestItem>>({});
 
-  return <div className="stack">
-    <div className="page-toolbar"><input className="search" type="search" aria-label="筛选渠道" placeholder="筛选渠道…" value={search} onChange={(event) => setSearch(event.target.value)} /><div className="toolbar-actions"><Refresh loading={resource.loading} onClick={resource.refresh} /><Button variant="primary" onClick={add}><Plus />添加渠道</Button></div></div>
-    <ErrorBox>{resource.error}</ErrorBox><Notice>{notice}</Notice>
-    <Panel title="上游渠道" detail={`已配置 ${channels.length} 个 · 已启用 ${channels.filter((channel) => channel.enabled).length} 个`}>
-      {!resource.data && resource.loading ? <Loading /> : filtered.length ? <Table columns={["渠道", "提供商", "路由", "模型目录", "状态", ""]} label="上游渠道">
-        {filtered.map((channel) => <tr key={channel.id}>
-          <td><strong>{channel.name}</strong><small className="cell-note truncate" title={channel.base_url}>{channel.base_url}</small></td>
-          <td>{providerLabels[channel.provider]}<small className="cell-note">{channel.has_key ? "已配置密钥" : "未配置密钥"}</small></td>
-          <td><span>P{channel.priority} / W{channel.weight}</span><small className="cell-note">最大并发 {channel.max_concurrency}</small></td>
-          <td><Button variant="ghost" onClick={() => setDialog({ kind: "catalog", id: channel.id })}><BookOpen />{catalogModels(channel.catalog).length} 个模型</Button></td>
-          <td><Enabled enabled={channel.enabled} /></td>
-          <td><div className="row-actions">
-            <Button variant="ghost" onClick={() => setDialog({ kind: "test", id: channel.id })}><Activity />测试</Button>
-            {channel.provider === "opencode_go" && <Button variant="ghost" className="icon-button" title="用量限制" aria-label={`查看 ${channel.name} 的用量限制`} onClick={() => setDialog({ kind: "usage", id: channel.id })}><CircleGauge /></Button>}
-            <Button variant="ghost" className="icon-button" title="编辑" aria-label={`编辑 ${channel.name}`} onClick={() => setDialog({ kind: "edit", id: channel.id })}><Pencil /></Button>
-            <Button variant="ghost" className="icon-button" title="删除" aria-label={`删除 ${channel.name}`} onClick={() => setDialog({ kind: "delete", id: channel.id })}><Trash2 /></Button>
-          </div></td>
-        </tr>)}
-      </Table> : !resource.error && <Empty title={channels.length ? "没有匹配的渠道" : "尚未配置渠道"} />}
-    </Panel>
-    {(dialog?.kind === "create" || (dialog?.kind === "edit" && selected)) && <ChannelEditor channel={selected} onClose={close} onSaved={() => { close(); resource.refresh(); setNotice("渠道已保存。"); }} />}
-    {dialog?.kind === "delete" && selected && <DeleteDialog item={selected.name} onClose={close} remove={async () => {
-      await api("/channels/" + encodeURIComponent(selected.id), { method: "DELETE" }); close(); resource.refresh(); setNotice("渠道已删除。");
-    }} />}
-    {dialog?.kind === "catalog" && selected && <ChannelCatalog channel={selected} onClose={close} onRefresh={resource.refresh} />}
-    {dialog?.kind === "test" && selected && <ChannelTest channel={selected} onClose={close} />}
-    {dialog?.kind === "usage" && selected && <ChannelUsage channel={selected} onClose={close} />}
-    {channels.length > 0 && <div className="legend muted"><Badge>P</Badge> 优先级 <Badge>W</Badge> 权重</div>}
-  </div>;
+  const channels = resource.data ?? [];
+  const allRoutes = routesResource.data ?? [];
+  const runtimeMap = healthResource.data?.routing?.channels ?? {};
+
+  const routeCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of allRoutes) {
+      map.set(r.channel_id, (map.get(r.channel_id) ?? 0) + 1);
+    }
+    return map;
+  }, [allRoutes]);
+
+  const term = search.trim().toLowerCase();
+  const filtered = channels.filter((ch) =>
+    [ch.name, providerLabels[ch.provider], ch.base_url].some((f) => f.toLowerCase().includes(term)),
+  );
+  const selected = dialog && "id" in dialog ? channels.find((ch) => ch.id === dialog.id) : undefined;
+  const close = () => setDialog(undefined);
+
+  function refreshAll() {
+    resource.refresh();
+    routesResource.refresh();
+    healthResource.refresh();
+  }
+
+  async function runBatchTest() {
+    await batchAction.run(async () => {
+      const res = await api<{ results: BatchTestItem[] }>("/channels/test-batch", {
+        method: "POST",
+        body: {},
+      });
+      const map: Record<string, BatchTestItem> = {};
+      let okCount = 0;
+      for (const item of res.results) {
+        map[item.channel_id] = item;
+        if (item.ok) okCount += 1;
+      }
+      setBatchResults(map);
+      toast.success(`批量测活完成：${okCount} / ${res.results.length} 个渠道通过`);
+    });
+  }
+
+  async function resetHealth(ch: Channel) {
+    await resetAction.run(async () => {
+      await api(`/channels/${encodeURIComponent(ch.id)}/reset`, { method: "POST" });
+      healthResource.refresh();
+      toast.success(`已清除「${ch.name}」的隔离与熔断状态`);
+    });
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="w-full sm:w-80">
+          <Input
+            icon={<Search className="h-3.5 w-3.5" />}
+            placeholder="搜索渠道名称、提供商或 URL…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            loading={batchAction.busy}
+            disabled={!channels.some((c) => c.enabled)}
+            icon={<Sparkles className="h-3.5 w-3.5 text-[var(--primary)]" />}
+            onClick={() => void runBatchTest()}
+          >
+            一键测活
+          </Button>
+          <Refresh loading={resource.loading || healthResource.loading} onClick={refreshAll} />
+          <Button
+            variant="primary"
+            size="sm"
+            icon={<Plus className="h-3.5 w-3.5" />}
+            onClick={() => setDialog({ kind: "create" })}
+          >
+            添加渠道
+          </Button>
+        </div>
+      </div>
+
+      <ErrorBox>{resource.error || routesResource.error || batchAction.error || resetAction.error}</ErrorBox>
+
+      <Panel
+        title="上游渠道列表"
+        detail={`共 ${channels.length} 个渠道 · 已启用 ${channels.filter((c) => c.enabled).length} 个 · 关联 ${allRoutes.length} 条模型路由`}
+      >
+        {resource.loading && !resource.data ? (
+          <Loading />
+        ) : filtered.length === 0 ? (
+          <Empty
+            title={channels.length ? "没有匹配的渠道" : "尚未配置任何上游渠道"}
+            description="支持 OpenAI、DeepSeek 与 OpenCode Go。添加渠道后可直接在抽屉内批量导入模型与配置映射。"
+            action={
+              !channels.length && (
+                <Button variant="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setDialog({ kind: "create" })}>
+                  添加第一个渠道
+                </Button>
+              )
+            }
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-[var(--surface-muted)]/60 text-[var(--text-muted)]">
+                <tr>
+                  <th className="px-4 py-2.5 text-left font-medium">渠道</th>
+                  <th className="px-4 py-2.5 text-left font-medium">实时健康</th>
+                  <th className="px-4 py-2.5 text-left font-medium">并发水位</th>
+                  <th className="px-4 py-2.5 text-left font-medium">调度参数</th>
+                  <th className="px-4 py-2.5 text-left font-medium">路由 / 目录</th>
+                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border)]">
+                {filtered.map((ch) => {
+                  const rt = runtimeMap[ch.id];
+                  const inFlight = rt?.in_flight ?? 0;
+                  const maxConc = rt?.max_concurrency ?? ch.max_concurrency;
+                  const testRes = batchResults[ch.id];
+                  const rCount = routeCounts.get(ch.id) ?? 0;
+                  const cCount = catalogModels(ch.catalog).length;
+                  const isAlert =
+                    rt &&
+                    (rt.quarantined ||
+                      rt.throttle_ms > 0 ||
+                      rt.unreachable_ms > 0 ||
+                      rt.models.some((m) => m.circuit !== "closed"));
+
+                  return (
+                    <tr key={ch.id} className="hover:bg-[var(--surface-hover)]">
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <strong className="text-sm font-semibold text-[var(--text)]">{ch.name}</strong>
+                          <Badge>{providerLabels[ch.provider]}</Badge>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate max-w-[260px]" title={ch.base_url}>
+                          {ch.base_url}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <ChannelHealthBadge enabled={ch.enabled} runtime={rt} />
+                          {testRes && (
+                            <Badge tone={testRes.ok ? "good" : "bad"}>
+                              {testRes.ok ? <Check className="h-3 w-3" /> : null}
+                              {testRes.ok ? `${formatMs(testRes.elapsed_ms)}` : "测活失败"}
+                            </Badge>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 min-w-[130px]">
+                        <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums mb-1">
+                          <span>{inFlight} / {maxConc}</span>
+                        </div>
+                        <ProgressBar
+                          value={inFlight}
+                          max={maxConc}
+                          tone={inFlight >= maxConc ? "bad" : inFlight > maxConc * 0.75 ? "warn" : "primary"}
+                        />
+                      </td>
+                      <td className="px-4 py-3 text-[var(--text-secondary)] tabular-nums whitespace-nowrap">
+                        <div>优先级 {ch.priority} · 权重 {ch.weight}</div>
+                        <div className="text-[11px] text-[var(--text-muted)]">超时 {ch.timeout_ms / 1000}s</div>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => setDialog({ kind: "edit", id: ch.id, initialTab: "mapping" })}
+                          >
+                            {rCount} 条映射
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon={<BookOpen className="h-3 w-3" />}
+                            onClick={() => setDialog({ kind: "catalog", id: ch.id })}
+                          >
+                            {cCount}
+                          </Button>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {isAlert && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              title="重置渠道健康状态"
+                              loading={resetAction.busy}
+                              onClick={() => void resetHealth(ch)}
+                              icon={<RotateCcw className="h-3.5 w-3.5 text-[var(--warning)]" />}
+                            >
+                              恢复
+                            </Button>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon={<Activity className="h-3.5 w-3.5" />}
+                            onClick={() => setDialog({ kind: "edit", id: ch.id, initialTab: "probe" })}
+                          >
+                            诊断
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            onClick={() => setDialog({ kind: "edit", id: ch.id, initialTab: "connection" })}
+                          >
+                            编辑
+                          </Button>
+                          <DropdownMenu
+                            trigger={
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                aria-label={`${ch.name} 更多操作`}
+                                icon={<Ellipsis className="h-4 w-4" />}
+                              />
+                            }
+                            items={[
+                              {
+                                key: "mapping",
+                                label: "管理模型映射",
+                                icon: <Layers className="h-3.5 w-3.5" />,
+                                onClick: () => setDialog({ kind: "edit", id: ch.id, initialTab: "mapping" }),
+                              },
+                              ...(ch.provider === "opencode_go"
+                                ? [
+                                    {
+                                      key: "usage",
+                                      label: "账号用量限制",
+                                      icon: <CircleGauge className="h-3.5 w-3.5" />,
+                                      onClick: () => setDialog({ kind: "usage", id: ch.id }),
+                                    },
+                                  ]
+                                : []),
+                              {
+                                key: "delete",
+                                label: "删除渠道",
+                                icon: <Trash2 className="h-3.5 w-3.5" />,
+                                danger: true,
+                                onClick: () => {
+                                  setCascadeDelete(true);
+                                  setDialog({ kind: "delete", id: ch.id });
+                                },
+                              },
+                            ]}
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      {(dialog?.kind === "create" || (dialog?.kind === "edit" && selected)) && (
+        <ChannelEditor
+          key={dialog.kind === "edit" ? `${selected!.id}:${dialog.initialTab}` : "create"}
+          channel={selected}
+          routes={selected ? allRoutes.filter((r) => r.channel_id === selected.id) : []}
+          initialTab={dialog.initialTab ?? "connection"}
+          onClose={close}
+          onSaved={() => {
+            close();
+            refreshAll();
+          }}
+        />
+      )}
+
+      {dialog?.kind === "delete" && selected && (
+        <DeleteDialog
+          item={selected.name}
+          onClose={close}
+          extra={
+            (routeCounts.get(selected.id) ?? 0) > 0 ? (
+              <label className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/40 px-3 py-2 text-xs text-[var(--text)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cascadeDelete}
+                  onChange={(e) => setCascadeDelete(e.target.checked)}
+                  className="accent-[var(--primary)]"
+                />
+                <span>同时删除该渠道关联的 {routeCounts.get(selected.id)} 条模型路由</span>
+              </label>
+            ) : undefined
+          }
+          remove={async () => {
+            await api(
+              `/channels/${encodeURIComponent(selected.id)}${cascadeDelete ? "?cascade=true" : ""}`,
+              { method: "DELETE" },
+            );
+            close();
+            refreshAll();
+            toast.success(`渠道「${selected.name}」已删除`);
+          }}
+        />
+      )}
+
+      {dialog?.kind === "catalog" && selected && (
+        <ChannelCatalog channel={selected} onClose={close} onRefresh={refreshAll} />
+      )}
+
+      {dialog?.kind === "usage" && selected && <ChannelUsage channel={selected} onClose={close} />}
+    </div>
+  );
 }

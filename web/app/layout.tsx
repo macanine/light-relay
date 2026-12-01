@@ -7,8 +7,17 @@ export const metadata: Metadata = {
 };
 
 export default function Layout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="zh-CN" data-theme="light" suppressHydrationWarning>
-    <head><script dangerouslySetInnerHTML={{ __html: 'try{if(localStorage.getItem("light-relay-theme")==="dark")document.documentElement.dataset.theme="dark"}catch{}' }} /></head>
-    <body>{children}</body>
-  </html>;
+  return (
+    <html lang="zh-CN" data-theme="light" suppressHydrationWarning>
+      <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              'try{if(localStorage.getItem("light-relay-theme")==="dark")document.documentElement.dataset.theme="dark"}catch{}',
+          }}
+        />
+      </head>
+      <body>{children}</body>
+    </html>
+  );
 }

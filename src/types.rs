@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -89,7 +91,24 @@ pub(crate) struct AccessKey {
     pub name: String,
     pub enabled: bool,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
     pub created_at: i64,
+}
+
+impl AccessKey {
+    pub(crate) fn allows_channel(&self, id: &str) -> bool {
+        self.channel_ids.is_empty() || self.channel_ids.iter().any(|channel_id| channel_id == id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct ModelPrice {
+    pub input_per_1m: f64,
+    pub output_per_1m: f64,
+    pub cached_per_1m: f64,
+    pub cache_write_per_1m: f64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -101,9 +120,12 @@ pub(crate) struct Settings {
     pub prefix_ttl_secs: u64,
     pub max_attempts: usize,
     pub failover: bool,
+    pub failover_on_5xx: bool,
     pub breaker_failures: u32,
     pub breaker_cooldown_secs: u64,
+    pub quarantine_cooldown_secs: u64,
     pub probe_interval_secs: u64,
+    pub model_prices: BTreeMap<String, ModelPrice>,
 }
 
 impl Default for Settings {
@@ -115,9 +137,12 @@ impl Default for Settings {
             prefix_ttl_secs: 0,
             max_attempts: 2,
             failover: true,
+            failover_on_5xx: false,
             breaker_failures: 3,
             breaker_cooldown_secs: 30,
+            quarantine_cooldown_secs: 300,
             probe_interval_secs: 300,
+            model_prices: BTreeMap::new(),
         }
     }
 }

@@ -62,7 +62,7 @@ pub(crate) async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> R
         return unauthorized();
     };
     let mut names = std::collections::BTreeSet::new();
-    for route in snapshot.routes.iter().filter(|route| route.enabled) {
+    for route in snapshot.routes.iter().filter(|route| route.enabled && key.allows_channel(&route.channel_id)) {
         let Some(channel) = snapshot
             .channels
             .iter()
@@ -512,6 +512,14 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 Some(kind),
             );
         };
+        if !credential.allows_channel(&channel.id) {
+            return audit.stop(
+                StatusCode::FORBIDDEN,
+                "bound_channel_forbidden",
+                "The account that owns this resource is outside this key's channel scope",
+                Some(kind),
+            );
+        }
         if hard.is_some_and(|existing| existing != channel.id) {
             return audit.stop(
                 StatusCode::BAD_REQUEST,
@@ -550,6 +558,9 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
     let mut enabled = 0;
     let mut eligible = Vec::new();
     for route in mapped {
+        if !credential.allows_channel(&route.channel_id) {
+            continue;
+        }
         let Some(channel) = snapshot.channels.iter().find(|channel| {
             channel.id == route.channel_id
                 && channel.enabled
@@ -741,7 +752,9 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                     !connect,
                     start.elapsed(),
                 );
-                if connect {
+                let timeout = matches!(&result, Err(_))
+                    || matches!(&result, Ok(Err(error)) if error.is_timeout());
+                if connect || (settings.failover_on_5xx && hard.is_none() && attempt + 1 < max_attempts) {
                     if hard.is_some() {
                         return audit.stop(
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -750,18 +763,35 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                             None,
                         );
                     }
-                    previous = Some((channel.id.clone(), "connect_failure"));
+                    previous = Some((
+                        channel.id.clone(),
+                        if connect {
+                            "connect_failure"
+                        } else {
+                            "delivery_unknown"
+                        },
+                    ));
                     excluded.insert(channel.id.clone());
                     last_error = Some(error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream_connect_failed",
-                        "Could not connect to the upstream",
+                        if timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
+                        if connect {
+                            "upstream_connect_failed"
+                        } else {
+                            "upstream_delivery_unknown"
+                        },
+                        if connect {
+                            "Could not connect to the upstream"
+                        } else {
+                            "Upstream delivery could not be confirmed"
+                        },
                         None,
                     ));
                     continue;
                 }
-                let timeout = matches!(&result, Err(_))
-                    || matches!(&result, Ok(Err(error)) if error.is_timeout());
                 return audit.stop(
                     if timeout {
                         StatusCode::GATEWAY_TIMEOUT
@@ -805,6 +835,8 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
             let outcome =
                 provider::outcome(channel, status, &headers, bytes.as_ref().map(Bytes::as_ref));
             let rejected = matches!(outcome, Outcome::Throttle(_) | Outcome::Credential);
+            let retryable_failure =
+                settings.failover_on_5xx && matches!(outcome, Outcome::Failure);
             let reason = match &outcome {
                 Outcome::Throttle(_) if status == StatusCode::SERVICE_UNAVAILABLE => {
                     "upstream_overloaded"
@@ -834,7 +866,7 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                     None,
                 )
             };
-            if rejected && hard.is_none() {
+            if (rejected || retryable_failure) && hard.is_none() {
                 previous = Some((channel.id.clone(), reason));
                 excluded.insert(channel.id.clone());
                 last_error = Some(downstream);
@@ -859,6 +891,17 @@ async fn forward(app: Arc<App>, request: Request, api: Api) -> Response {
                 true,
                 start.elapsed(),
             );
+            if settings.failover_on_5xx && hard.is_none() && attempt + 1 < max_attempts {
+                previous = Some((channel.id.clone(), "unexpected_content_type"));
+                excluded.insert(channel.id.clone());
+                last_error = Some(error(
+                    StatusCode::BAD_GATEWAY,
+                    "unexpected_content_type",
+                    "Upstream did not return an SSE stream",
+                    None,
+                ));
+                continue;
+            }
             return audit.stop(
                 StatusCode::BAD_GATEWAY,
                 "unexpected_content_type",

@@ -195,6 +195,36 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) async fn save_channel_routes(
+        &self,
+        channel_id: &str,
+        routes: &[ModelRoute],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM model_routes WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(&mut *tx)
+            .await?;
+        for chunk in routes.chunks(500) {
+            let mut query = QueryBuilder::<Postgres>::new(
+                "INSERT INTO model_routes (id, channel_id, data) ",
+            );
+            let rows = chunk
+                .iter()
+                .map(|route| Ok((&route.id, &route.channel_id, serde_json::to_value(route)?)))
+                .collect::<Result<Vec<_>>>()?;
+            query.push_values(rows, |mut row, (id, ch_id, data)| {
+                row.push_bind(id).push_bind(ch_id).push_bind(data);
+            });
+            query.build().execute(&mut *tx).await?;
+        }
+        sqlx::query("UPDATE relay_config SET revision = revision + 1 WHERE singleton")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) async fn save_key(&self, key: &AccessKey) -> Result<()> {
         let mut data = serde_json::to_value(key)?;
         data.as_object_mut()
@@ -417,14 +447,14 @@ impl Store {
     async fn aggregate(&self, kind: &str, filters: &Filters) -> Result<Value> {
         let mut query = QueryBuilder::new(
             "WITH filtered AS (
-                SELECT at, data, data->>'model' AS model, data->>'channel_id' AS channel_id
+                SELECT at, data, data->>'model' AS model, data->>'channel_id' AS channel_id, data->>'key_id' AS key_id
                 FROM request_logs WHERE true",
         );
         filter_logs(&mut query, filters)?;
         if kind == "stats" {
-            query.push(") SELECT grouping(model), grouping(channel_id), model, channel_id,");
+            query.push(") SELECT grouping(model), grouping(channel_id), grouping(key_id), model, channel_id, key_id,");
         } else {
-            query.push(") SELECT 1, 1, NULL::text, NULL::text,");
+            query.push(") SELECT 1, 1, 1, NULL::text, NULL::text, NULL::text,");
         }
         query.push(
             " jsonb_build_object(
@@ -440,8 +470,13 @@ impl Store {
                 'cache_write_tokens', sum((data->'usage'->>'cache_write_tokens')::numeric),
                 'cache_miss_tokens', sum((data->'usage'->>'cache_miss_tokens')::numeric),
                 'eligible_input_tokens', sum((data->'usage'->>'eligible_input_tokens')::numeric),
+                'billed_uncached_input_tokens', sum((data->'usage'->>'billed_uncached_input_tokens')::numeric),
+                'reasoning_tokens', sum((data->'usage'->>'reasoning_tokens')::numeric),
+                'cost', sum((data->'usage'->>'cost')::double precision),
                 'avg_elapsed_ms', avg((data->>'elapsed_ms')::double precision),
+                'p95_elapsed_ms', percentile_cont(0.95) WITHIN GROUP (ORDER BY (data->>'elapsed_ms')::double precision),
                 'avg_ttft_ms', avg((data->>'ttft_ms')::double precision),
+                'p95_ttft_ms', percentile_cont(0.95) WITHIN GROUP (ORDER BY (data->>'ttft_ms')::double precision),
                 'attempts', coalesce(sum(CASE WHEN jsonb_typeof(data->'attempts') = 'array'
                                               THEN jsonb_array_length(data->'attempts') END), 0),
                 'retries', coalesce(sum((data->>'retries')::bigint), 0),
@@ -453,25 +488,30 @@ impl Store {
         );
         if kind == "stats" {
             query.push(
-                " GROUP BY GROUPING SETS ((), (model), (channel_id)) ORDER BY model, channel_id",
+                " GROUP BY GROUPING SETS ((), (model), (channel_id), (key_id)) ORDER BY model, channel_id, key_id",
             );
         }
         let rows = query
-            .build_query_as::<(i32, i32, Option<String>, Option<String>, Value)>()
+            .build_query_as::<(i32, i32, i32, Option<String>, Option<String>, Option<String>, Value)>()
             .fetch_all(&self.pool)
             .await?;
         let mut total = Value::Null;
         let mut by_model = Vec::new();
         let mut by_channel = Vec::new();
-        for (grouping_model, grouping_channel, model, channel_id, mut metrics) in rows {
-            match (grouping_model, grouping_channel) {
-                (0, 1) => {
+        let mut by_key = Vec::new();
+        for (g_model, g_channel, g_key, model, channel_id, key_id, mut metrics) in rows {
+            match (g_model, g_channel, g_key) {
+                (0, 1, 1) => {
                     metrics["model"] = json!(model);
                     by_model.push(metrics);
                 }
-                (1, 0) => {
+                (1, 0, 1) => {
                     metrics["channel_id"] = json!(channel_id);
                     by_channel.push(metrics);
+                }
+                (1, 1, 0) => {
+                    metrics["key_id"] = json!(key_id);
+                    by_key.push(metrics);
                 }
                 _ => total = metrics,
             }
@@ -479,8 +519,47 @@ impl Store {
         if kind == "stats" {
             total["by_model"] = Value::Array(by_model);
             total["by_channel"] = Value::Array(by_channel);
+            total["by_key"] = Value::Array(by_key);
         }
         Ok(total)
+    }
+
+    pub(crate) async fn timeseries(
+        &self,
+        filters: &Filters,
+        bucket_secs: i64,
+    ) -> Result<Vec<(i64, Option<String>, Value)>> {
+        let bucket = bucket_secs.max(60);
+        let mut query = QueryBuilder::new("SELECT ((at / ");
+        query.push_bind(bucket);
+        query.push(") * ");
+        query.push_bind(bucket);
+        query.push(")::bigint AS bucket, data->>'model' AS model, jsonb_build_object(
+            'requests', count(*),
+            'success', count(*) FILTER (WHERE data->>'outcome' = 'success'),
+            'failed', count(*) FILTER (WHERE data->>'outcome' = 'failed'),
+            'incomplete', count(*) FILTER (WHERE data->>'outcome' = 'incomplete'),
+            'cancelled', count(*) FILTER (WHERE data->>'outcome' = 'cancelled'),
+            'failover', count(*) FILTER (WHERE data->'failover' = 'true'::jsonb),
+            'retries', coalesce(sum((data->>'retries')::bigint), 0),
+            'input_tokens', coalesce(sum((data->'usage'->>'input_tokens')::numeric), 0),
+            'output_tokens', coalesce(sum((data->'usage'->>'output_tokens')::numeric), 0),
+            'cached_tokens', coalesce(sum((data->'usage'->>'cached_tokens')::numeric), 0),
+            'cache_write_tokens', coalesce(sum((data->'usage'->>'cache_write_tokens')::numeric), 0),
+            'reasoning_tokens', coalesce(sum((data->'usage'->>'reasoning_tokens')::numeric), 0),
+            'total_tokens', coalesce(sum((data->'usage'->>'total_tokens')::numeric), 0),
+            'cost', sum((data->'usage'->>'cost')::double precision),
+            'sum_elapsed_ms', coalesce(sum((data->>'elapsed_ms')::double precision), 0),
+            'cnt_elapsed', count(data->>'elapsed_ms'),
+            'sum_ttft_ms', coalesce(sum((data->>'ttft_ms')::double precision), 0),
+            'cnt_ttft', count(data->>'ttft_ms')
+        ) FROM request_logs WHERE true");
+        filter_logs(&mut query, filters)?;
+        query.push(" GROUP BY bucket, model ORDER BY bucket ASC");
+        Ok(query
+            .build_query_as::<(i64, Option<String>, Value)>()
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     pub(crate) async fn put_affinity(
@@ -575,6 +654,17 @@ fn filter_logs<'args>(
         ("session_id", "data->>'session_digest'"),
     ] {
         equal_filter(query, filters, field, column);
+    }
+    if let Some(q) = filters.get("q").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let pattern = format!("%{q}%");
+        query
+            .push(" AND (request_id ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR data->>'model' ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR data->>'upstream_request_id' ILIKE ")
+            .push_bind(pattern)
+            .push(")");
     }
     filter_number(query, filters, "from", "at >= ")?;
     filter_number(query, filters, "to", "at <= ")
