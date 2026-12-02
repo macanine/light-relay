@@ -21,7 +21,7 @@ import type { ExchangeRates } from '../types/currencyDisplay';
 import type { DashboardResponse, DashboardTailResponse, WindowCredentialTraffic, WindowProviderTraffic, DashboardWindow } from '../types/dashboard';
 import type { DashboardModelsResponse } from '../types/dashboardModels';
 import type { DashboardTokenHeatmap } from '../types/tokenHeatmap';
-import type { InsightsCubeResponse, InsightsRhythmResponse } from '../types/insights';
+import type { InsightsClientsResponse, InsightsCubeResponse, InsightsRhythmResponse } from '../types/insights';
 import { getTimeZone } from '../utils/time';
 import { rememberRequestKeys, requestKeyForId } from '../components/usage/requestIds';
 import type { RequestFailureCode, UsageIngestRefresh } from '../types/usageEvents';
@@ -30,6 +30,12 @@ import type { UsageEventPage, UsageFacetsResponse, UsageEvent } from '../types/u
 
 /** The Lobe mark each upstream protocol is drawn with. */
 const PROVIDER_ICON_IDS: Record<string, string> = { openai: 'OpenAI', deepseek: 'DeepSeek', opencode_go: 'OpenCode' };
+
+/**
+ * Each channel's upstream keys by runtime index, named the way the channels page names them:
+ * the channel's own key first, then each added key. Refreshed with the identity directory.
+ */
+export const upstreamKeyNames = new Map<string, Map<string, string>>();
 
 /** One stored request: the list's view of it and the gateway's own record. */
 export interface RequestDetail {
@@ -312,6 +318,11 @@ export const api = {
     request<DashboardTokenHeatmap>(analyticsPath('/analytics/heatmap', withQuery('', { tz: timezone, key_id: keyId }).slice(1))),
   getInsightsCube: (query: string, signal?: AbortSignal) =>
     request<InsightsCubeResponse>(analyticsPath('/analytics/cube', query), { signal }),
+  /** Light Relay records no client program per request; the access key is its caller identity. */
+  async getInsightsClients(query: string): Promise<InsightsClientsResponse> {
+    const cube = await request<InsightsCubeResponse>(analyticsPath('/analytics/cube', query));
+    return { window: cube.window, coverage: { total_requests: 0, retained_requests: 0 }, clients: [] };
+  },
   getInsightsRhythm: (query: string, signal?: AbortSignal) =>
     request<InsightsRhythmResponse>(analyticsPath('/analytics/rhythm', query), { signal }),
 
@@ -347,6 +358,13 @@ export const api = {
    */
   async getIdentityDirectory(options: { signal?: AbortSignal } = {}): Promise<IdentityDirectoryResponse> {
     const channels = await request<Channel[]>('/channels', { signal: options.signal });
+    upstreamKeyNames.clear();
+    for (const channel of channels) {
+      upstreamKeyNames.set(channel.id, new Map([
+        [channel.id, `${channel.name}（主密钥）`],
+        ...(channel.upstream_keys ?? []).map((key): [string, string] => [key.id, `${channel.name}（${key.name || key.id.slice(-6)}）`]),
+      ]));
+    }
     return {
       providers: channels.map((channel) => {
         const indexes = [channel.id, ...(channel.upstream_keys ?? []).map((key) => key.id)];
