@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="2 2 60 60" width="60" height="60">
+  <style>
+    .ink { fill: #1e1e20; } .accent { fill: #1c6ba3; }
+    @media (prefers-color-scheme: dark) { .ink { fill: #e3e3e4; } .accent { fill: #00a2fb; } }
+  </style>
+  <path class="ink" fill-rule="evenodd" d="M 16 2 H 48 A 14 14 0 0 1 62 16 V 48 A 14 14 0 0 1 48 62 H 16 A 14 14 0 0 1 2 48 V 16 A 14 14 0 0 1 16 2 Z M 17 10 A 7 7 0 0 0 10 17 V 47 A 7 7 0 0 0 17 54 H 47 A 7 7 0 0 0 54 47 V 17 A 7 7 0 0 0 47 10 Z"/>
+  <path class="accent" d="M 36 13 L 19 36 H 30 L 27 51 L 45 27 H 33.5 Z"/>
+</svg>

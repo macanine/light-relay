@@ -12,11 +12,15 @@ pub(crate) async fn serve(request: Request) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = request.uri().path().strip_prefix('/').unwrap_or_default();
-    let file = match path.trim_end_matches('/') {
-        "" | "channels" | "models" | "routing" | "sessions" | "logs" | "settings" | "keys" => {
+    let file = match ASSETS.binary_search_by_key(&path, |(path, _)| *path) {
+        Ok(_) => path,
+        // The console routes in the browser: any address that is not a file is one of its pages.
+        // A missing asset (a dotted name, or anything under `assets/`) stays a 404 rather than
+        // answering a script request with HTML.
+        Err(_) if !path.starts_with("assets/") && !path.rsplit('/').next().unwrap_or_default().contains('.') => {
             "index.html"
         }
-        _ => path,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
     let Ok(index) = ASSETS.binary_search_by_key(&file, |(path, _)| *path) else {
         return StatusCode::NOT_FOUND.into_response();
