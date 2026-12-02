@@ -27,6 +27,8 @@ import { getTimeZone } from '../utils/time';
 import { rememberRequestKeys, requestKeyForId } from '../components/usage/requestIds';
 import type { RequestFailureCode, UsageEventDetailSection, UsageEventRelatedError, UsageIngestRefresh } from '../types/usageEvents';
 import type { IdentityDirectoryResponse } from '../types/identityDirectory';
+import { AUDIT_PAGE_SIZE, AUDIT_RANGES, categoryOf, type AuditBucket, type AuditEvent, type AuditFilters, type AuditPage } from '../types/audit';
+import { auditEventOf } from '../types/relayAudit';
 import type { UsageEventPage, UsageFacetsResponse, UsageEvent } from '../types/usageEvents';
 
 /** The Lobe mark each upstream protocol is drawn with. */
@@ -411,9 +413,63 @@ export const api = {
     return [];
   },
 
+  // ── Audit trail ────────────────────────────────────────────────────────────
+  /**
+   * The gateway keeps the trail newest first without server-side filters, so the console reads
+   * the recent trail and narrows it here; a page cursor is an offset into the filtered trail.
+   */
+  async getAuditEvents(filters: AuditFilters, before?: string): Promise<AuditPage> {
+    const all = await readAuditTrail();
+    const matched = all.filter((event) => matchesAudit(event, filters));
+    const offset = before ? Number(before) || 0 : 0;
+    const events = matched.slice(offset, offset + AUDIT_PAGE_SIZE);
+    return { events, nextCursor: offset + AUDIT_PAGE_SIZE < matched.length ? String(offset + AUDIT_PAGE_SIZE) : undefined };
+  },
+  async getAuditSummary(filters: AuditFilters): Promise<AuditBucket[]> {
+    const all = await readAuditTrail();
+    const counts = new Map<string, AuditBucket>();
+    for (const event of all) {
+      if (!matchesAudit(event, { ...filters, categories: [], outcome: 'all' })) continue;
+      const prefix = event.action.split('.')[0];
+      const outcome: AuditBucket['outcome'] = event.result === 'success' ? 'succeeded' : 'failed';
+      const key = `${prefix}|${outcome}`;
+      const bucket: AuditBucket = counts.get(key) ?? { prefix, outcome, count: 0 };
+      bucket.count += 1;
+      counts.set(key, bucket);
+    }
+    return [...counts.values()];
+  },
+  async exportAuditEvents(filters: AuditFilters): Promise<Blob> {
+    const all = await readAuditTrail();
+    const rows = all.filter((event) => matchesAudit(event, filters));
+    return new Blob([JSON.stringify(rows, null, 2)], { type: 'application/json' });
+  },
+
   // ── Export ─────────────────────────────────────────────────────────────────
   exportConfigUrl: () => `${ADMIN_PATH}/config/export`,
   exportLogsUrl: (filters: LogFilters = {}) => withQuery(`${ADMIN_PATH}/logs/export`, filters as Filters),
 };
 
 export type Api = typeof api;
+
+const AUDIT_READ_LIMIT = 1000;
+
+async function readAuditTrail(): Promise<AuditEvent[]> {
+  const entries = await request<AuditEntry[]>(withQuery('/audit', { limit: AUDIT_READ_LIMIT }));
+  return entries.map(auditEventOf);
+}
+
+function matchesAudit(event: AuditEvent, filters: AuditFilters, now = Date.now()): boolean {
+  const span = AUDIT_RANGES[filters.range];
+  if (span !== undefined && event.occurred_at_ms < now - span) return false;
+  if (filters.categories.length > 0 && !filters.categories.includes(event.action.split('.')[0])) return false;
+  if (filters.outcome === 'succeeded' && event.result !== 'success') return false;
+  if (filters.outcome === 'failed' && event.result === 'success') return false;
+  if (filters.outcome === 'unfinished') return false;
+  const needle = filters.search.trim().toLowerCase();
+  if (needle) {
+    const haystack = [event.action, event.target_id, event.source_summary, JSON.stringify(event.details ?? {})].join(' ').toLowerCase();
+    if (!haystack.includes(needle)) return false;
+  }
+  return categoryOf(event.action) !== undefined || filters.categories.length === 0;
+}
