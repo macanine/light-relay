@@ -10,7 +10,7 @@ use argon2::{
     Argon2, PasswordHasher, PasswordVerifier,
 };
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
@@ -90,6 +90,9 @@ pub(crate) fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/analytics/heatmap", get(analytics_heatmap))
         .route("/analytics/cube", get(analytics_cube))
         .route("/analytics/rhythm", get(analytics_rhythm))
+        .route("/analytics/requests", get(analytics_requests))
+        .route("/analytics/requests/facets", get(analytics_request_facets))
+        .route("/analytics/requests/{id}", get(analytics_request))
         .route("/settings/alert-test", post(alert_test))
         .route("/routing/events", get(routing_events))
         .route("/routing/history", get(routing_history))
@@ -2121,6 +2124,44 @@ async fn analytics_rhythm(
 ) -> Result {
     authorize(&app, &admin, &headers, false).await?;
     analytics_result(analytics::insights_rhythm(app.store.pool(), &filters, now()).await)
+}
+
+async fn analytics_requests(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    analytics_result(analytics::requests(app.store.pool(), raw.as_deref(), &snapshot, now()).await)
+}
+
+async fn analytics_request_facets(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    analytics_result(analytics::request_facets(app.store.pool(), raw.as_deref(), &snapshot, now()).await)
+}
+
+async fn analytics_request(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    match analytics::request_detail(app.store.pool(), &id, &snapshot).await {
+        Ok(Some(value)) => Ok(Json(value)),
+        Ok(None) => Err(missing()),
+        Err(analytics::Fault::Bad(message)) => Err(bad(message)),
+        Err(analytics::Fault::Failed(error)) => Err(failed(error)),
+    }
 }
 
 async fn routing_history(

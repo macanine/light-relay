@@ -479,7 +479,7 @@ export function resolveProviderInfo(
   };
   if (lookup.kind === 'matched') {
     const matched = lookup.provider;
-    const providerName = matched.name.trim() || event.resource_name?.trim() || event.provider?.trim() || 'Unknown';
+    const providerName = matched.name.trim() || event.resource_name?.trim() || event.provider?.trim() || '未路由';
     return {
       isOAuth: false,
       ...resolveProviderMark({ ...matched, family: matched.family || event.provider || '', name: providerName, aliases: [event.provider] }, sources),
@@ -498,7 +498,7 @@ export function resolveProviderInfo(
         || event.resource_name?.trim()
         || archivedCred.upstream_name?.trim()
         || event.provider?.trim()
-        || 'Unknown';
+        || '未路由';
       const recorded = resolveRecordedProviderMark(
         archivedCred.provider_key || event.provider || '',
         archivedTitle,
@@ -527,7 +527,7 @@ export function resolveProviderInfo(
         || event.resource_name?.trim()
         || archivedProv.upstream_name?.trim()
         || event.provider?.trim()
-        || 'Unknown';
+        || '未路由';
       const recorded = resolveRecordedProviderMark(
         event.provider || archivedProv.provider_key,
         archivedTitle,
@@ -549,7 +549,7 @@ export function resolveProviderInfo(
     }
   }
 
-  const providerName = event.resource_name?.trim() || event.provider?.trim() || 'Unknown';
+  const providerName = event.resource_name?.trim() || event.provider?.trim() || '未路由';
   // A record left without a configured provider is ambiguous in two different ways, and a
   // reader has to be able to tell them apart. Its own label is the truth when the catalog was
   // read and does not claim the record - a provider someone deleted, or a request the console

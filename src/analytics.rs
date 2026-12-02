@@ -58,7 +58,8 @@ const CALENDAR_PRESETS: [(&str, &str, i32); 6] = [
     ("last_month", "month", -1),
 ];
 
-const SPAN_PRESETS: [(&str, i64); 6] = [
+const SPAN_PRESETS: [(&str, i64); 7] = [
+    ("15m", 900),
     ("1h", 3_600),
     ("6h", 21_600),
     ("24h", 86_400),
@@ -1012,6 +1013,287 @@ pub(crate) async fn insights_rhythm(pool: &PgPool, filters: &Filters, now: i64) 
             "widened": false,
         },
         "cells": cells,
+    }))
+}
+
+
+/// A request-list query: every value of every parameter, since list filters repeat a key to mean
+/// "any of these".
+pub(crate) struct ListQuery {
+    pairs: Vec<(String, String)>,
+}
+
+impl ListQuery {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        Self {
+            pairs: url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+                .into_owned()
+                .filter(|(_, value)| !value.is_empty())
+                .collect(),
+        }
+    }
+
+    fn all(&self, key: &str) -> Vec<String> {
+        self.pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect()
+    }
+
+    fn one(&self, key: &str) -> Option<&str> {
+        self.pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn filters(&self) -> Filters {
+        self.pairs.iter().cloned().collect()
+    }
+
+    fn number(&self, key: &str) -> Result<Option<f64>> {
+        self.one(key).map(|v| v.parse::<f64>().map_err(|_| Fault::Bad("筛选条件无效"))).transpose()
+    }
+}
+
+/// The list's multi-value filters and the log columns they match. `model` is the upstream model
+/// the gateway called; `model_alias` is the model the client asked for.
+const LIST_FILTERS: [(&str, &str); 7] = [
+    ("model", "coalesce(data->>'upstream_model', data->>'model')"),
+    ("response_model", "coalesce(data->>'upstream_model', data->>'model')"),
+    ("model_alias", "data->>'model'"),
+    ("provider", "data->>'channel_id'"),
+    ("auth_index", "coalesce(data->>'upstream_key_id', data->>'channel_id')"),
+    ("api_key", "coalesce(data->>'key_id', '')"),
+    ("executor", "data->>'api'"),
+];
+
+fn push_list_filters(query: &mut QueryBuilder<'_, Postgres>, list: &ListQuery, window: &Window) -> Result<()> {
+    query.push(" WHERE at >= ").push_bind(window.from).push(" AND at < ").push_bind(window.to);
+    for (key, column) in LIST_FILTERS {
+        let values = list.all(key);
+        if !values.is_empty() {
+            query.push(" AND ").push(column).push(" = ANY(").push_bind(values).push(")");
+        }
+    }
+    let sources = list.all("source");
+    if !sources.is_empty() {
+        query.push(" AND coalesce(data->>'origin', 'openai') = ANY(").push_bind(sources).push(")");
+    }
+    match list.one("result") {
+        Some("success") => {
+            query.push(" AND data->>'outcome' = 'success'");
+        }
+        Some("failed") => {
+            query.push(" AND data->>'outcome' <> 'success'");
+        }
+        _ => {}
+    }
+    match list.one("failure") {
+        Some("rate_limited_429") => {
+            query.push(" AND data->>'outcome' <> 'success' AND (data->>'status')::int = 429");
+        }
+        Some("upstream_5xx") => {
+            query.push(" AND data->>'outcome' <> 'success' AND (data->>'status')::int >= 500");
+        }
+        Some("stream_truncated") => {
+            query.push(" AND data->>'outcome' IN ('incomplete', 'cancelled')");
+        }
+        Some("other_failures") => {
+            query.push(
+                " AND data->>'outcome' = 'failed' AND coalesce((data->>'status')::int, 0) <> 429
+                  AND coalesce((data->>'status')::int, 0) < 500",
+            );
+        }
+        _ => {}
+    }
+    match list.one("transport") {
+        Some("stream") => {
+            query.push(" AND data->>'ttft_ms' IS NOT NULL");
+        }
+        Some("non_stream") => {
+            query.push(" AND data->>'ttft_ms' IS NULL");
+        }
+        _ => {}
+    }
+    match list.one("cost") {
+        Some("priced") => {
+            query.push(" AND data->>'cost_usd' IS NOT NULL");
+        }
+        Some("unpriced") => {
+            query.push(" AND data->>'cost_usd' IS NULL");
+        }
+        _ => {}
+    }
+    for (key, column) in [("request_id", "request_id"), ("endpoint", "data->>'api'")] {
+        if let Some(value) = list.one(key) {
+            query.push(" AND ").push(column).push(" ILIKE ").push_bind(format!("%{value}%"));
+        }
+    }
+    if let Some(q) = list.one("q").map(str::trim).filter(|q| !q.is_empty()) {
+        let pattern = format!("%{q}%");
+        query.push(" AND (request_id ILIKE ").push_bind(pattern.clone());
+        for column in ["data->>'model'", "data->>'upstream_model'", "data->>'upstream_request_id'", "data->>'error'"] {
+            query.push(" OR ").push(column).push(" ILIKE ").push_bind(pattern.clone());
+        }
+        query.push(")");
+    }
+    for (range, column) in [
+        ("latency", "(data->>'elapsed_ms')::float8"),
+        ("tokens", "(data->'usage'->>'total_tokens')::float8"),
+        ("cost", "(data->>'cost_usd')::float8"),
+    ] {
+        if let Some(min) = list.number(&format!("{range}_min"))? {
+            query.push(" AND ").push(column).push(" >= ").push_bind(min);
+        }
+        if let Some(max) = list.number(&format!("{range}_max"))? {
+            query.push(" AND ").push(column).push(" <= ").push_bind(max);
+        }
+    }
+    Ok(())
+}
+
+/// A stable numeric id for a request, for list selection and keyed rendering.
+fn request_number(request_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in request_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash & ((1 << 52) - 1)
+}
+
+fn usage_event(data: &Value, snapshot: &Snapshot) -> Value {
+    let text = |key: &str| data[key].as_str().unwrap_or_default();
+    let number = |value: &Value| value.as_f64().unwrap_or(0.0);
+    let usage = &data["usage"];
+    let request_id = text("request_id");
+    let key_id = text("key_id");
+    let key = snapshot.keys.iter().find(|key| key.id == key_id);
+    let channel_id = text("channel_id");
+    let upstream_key = data["upstream_key_id"].as_str().unwrap_or(channel_id);
+    let model = data["upstream_model"].as_str().filter(|m| !m.is_empty()).unwrap_or(text("model"));
+    let failed = text("outcome") != "success";
+    let input = number(&usage["input_tokens"]);
+    let output = number(&usage["output_tokens"]);
+    let cached = number(&usage["cached_tokens"]);
+    let total = usage["total_tokens"].as_f64().unwrap_or(input + output);
+    json!({
+        "id": request_number(request_id),
+        "event_key": request_id,
+        "request_id": request_id,
+        "timestamp_ms": data["at"].as_i64().unwrap_or_default() * 1000,
+        "provider": channel_id,
+        "endpoint": text("api"),
+        "executor_type": text("api"),
+        "auth_type": "api_key",
+        "auth_index": upstream_key,
+        "api_group_key": key_id,
+        "api_group_label": key.map(|key| key.name.as_str()),
+        "api_key_alias": key.map(|key| key.name.as_str()),
+        "source": data["origin"].as_str().unwrap_or("openai"),
+        "model": model,
+        "model_alias": text("model"),
+        "response_model": data["upstream_model"],
+        "failed": failed,
+        "fail_status_code": if failed { data["status"].clone() } else { Value::Null },
+        "generate": true,
+        "stream": !data["ttft_ms"].is_null(),
+        "latency_ms": number(&data["elapsed_ms"]).round(),
+        "ttft_ms": data["ttft_ms"].as_f64().map(f64::round),
+        "tokens": {
+            "input": input,
+            "output": output,
+            "reasoning": number(&usage["reasoning_tokens"]),
+            "cached": cached,
+            "cache_read": cached,
+            "cache_creation": number(&usage["cache_write_tokens"]),
+            "total": total,
+        },
+        "has_request_log": false,
+        "cost_usd": data["cost_usd"],
+        "pricing_status": if data["cost_usd"].is_null() { "unpriced" } else { "priced" },
+        "outcome": text("outcome"),
+        "error": data["error"],
+    })
+}
+
+/// One page of the request list, newest first, in the shape the console's request list reads.
+pub(crate) async fn requests(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+    let list = ListQuery::parse(raw);
+    let window = resolve_window(pool, &list.filters(), "1h", now).await?;
+    let limit = list.one("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(100).clamp(1, 500);
+    let offset = list.one("cursor").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
+    let mut query = QueryBuilder::new("SELECT data FROM request_logs");
+    push_list_filters(&mut query, &list, &window)?;
+    query.push(" ORDER BY at DESC, request_id DESC LIMIT ").push_bind(limit + 1).push(" OFFSET ").push_bind(offset);
+    let mut rows: Vec<Value> = query.build_query_scalar().fetch_all(pool).await?;
+    let has_more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let mut page = json!({
+        "window": {"from": window.from * 1000, "to": window.to * 1000, "preset": window.preset},
+        "items": rows.iter().map(|row| usage_event(row, snapshot)).collect::<Vec<_>>(),
+        "has_more": has_more,
+        "limit": limit,
+        "total": Value::Null,
+    });
+    if has_more {
+        page["next_cursor"] = json!((offset + limit).to_string());
+    }
+    let mut count = QueryBuilder::new("SELECT count(*) FROM request_logs");
+    push_list_filters(&mut count, &list, &window)?;
+    let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
+    page["total"] = json!(total);
+    Ok(page)
+}
+
+/// One stored request in the request list's shape, with the gateway's own record beside it.
+pub(crate) async fn request_detail(pool: &PgPool, request_id: &str, snapshot: &Snapshot) -> Result<Option<Value>> {
+    let row: Option<Value> = sqlx::query_scalar("SELECT data FROM request_logs WHERE request_id = $1")
+        .bind(request_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|data| json!({"event": usage_event(&data, snapshot), "record": data})))
+}
+
+/// The values each list filter can take within the window, with how many requests carry each.
+pub(crate) async fn request_facets(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+    let list = ListQuery::parse(raw);
+    let window = resolve_window(pool, &list.filters(), "1h", now).await?;
+    let mut facets = serde_json::Map::new();
+    let columns = [
+        ("models", "coalesce(data->>'upstream_model', data->>'model')"),
+        ("model_aliases", "data->>'model'"),
+        ("providers", "data->>'channel_id'"),
+        ("auth_indexes", "coalesce(data->>'upstream_key_id', data->>'channel_id')"),
+        ("api_group_keys", "coalesce(data->>'key_id', '')"),
+        ("sources", "coalesce(data->>'origin', 'openai')"),
+        ("executors", "data->>'api'"),
+    ];
+    for (name, column) in columns {
+        let mut query = QueryBuilder::new("SELECT ");
+        query.push(column).push(" AS value, count(*) FROM request_logs WHERE at >= ");
+        query.push_bind(window.from).push(" AND at < ").push_bind(window.to);
+        query.push(" GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 200");
+        let rows: Vec<(Option<String>, i64)> = query.build_query_as().fetch_all(pool).await?;
+        let values: Vec<Value> = rows
+            .into_iter()
+            .filter_map(|(value, requests)| {
+                let value = value?;
+                let mut entry = json!({"value": value, "requests": requests});
+                if name == "api_group_keys" {
+                    if let Some(key) = snapshot.keys.iter().find(|key| key.id == value) {
+                        entry["alias"] = json!(key.name);
+                    } else if value.is_empty() {
+                        entry["alias"] = json!("控制台");
+                    }
+                }
+                Some(entry)
+            })
+            .collect();
+        facets.insert(name.into(), Value::Array(values));
+    }
+    for name in ["auth_types", "reasoning_efforts", "service_tiers", "resolved_service_tiers"] {
+        facets.insert(name.into(), json!([]));
+    }
+    let bucket = auto_bucket(window.to - window.from, 120);
+    Ok(json!({
+        "window": {"from": window.from * 1000, "to": window.to * 1000, "bucket_ms": bucket.secs() * 1000},
+        "facets": facets,
     }))
 }
 

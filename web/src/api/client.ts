@@ -23,6 +23,19 @@ import type { DashboardModelsResponse } from '../types/dashboardModels';
 import type { DashboardTokenHeatmap } from '../types/tokenHeatmap';
 import type { InsightsCubeResponse, InsightsRhythmResponse } from '../types/insights';
 import { getTimeZone } from '../utils/time';
+import { rememberRequestKeys, requestKeyForId } from '../components/usage/requestIds';
+import type { RequestFailureCode, UsageIngestRefresh } from '../types/usageEvents';
+import type { IdentityDirectoryResponse } from '../types/identityDirectory';
+import type { UsageEventPage, UsageFacetsResponse, UsageEvent } from '../types/usageEvents';
+
+/** The Lobe mark each upstream protocol is drawn with. */
+const PROVIDER_ICON_IDS: Record<string, string> = { openai: 'OpenAI', deepseek: 'DeepSeek', opencode_go: 'OpenCode' };
+
+/** One stored request: the list's view of it and the gateway's own record. */
+export interface RequestDetail {
+  event: UsageEvent;
+  record: RequestLog;
+}
 
 /** Every admin endpoint lives under this prefix on the gateway's own origin. */
 export const ADMIN_PATH = '/admin/v1';
@@ -301,6 +314,67 @@ export const api = {
     request<InsightsCubeResponse>(analyticsPath('/analytics/cube', query), { signal }),
   getInsightsRhythm: (query: string, signal?: AbortSignal) =>
     request<InsightsRhythmResponse>(analyticsPath('/analytics/rhythm', query), { signal }),
+
+  async getUsageEvents(query: string, signal?: AbortSignal): Promise<UsageEventPage> {
+    const page = await request<UsageEventPage>(analyticsPath('/analytics/requests', query), { signal });
+    rememberRequestKeys(page.items);
+    return page;
+  },
+  /** One loaded record in the list's shape, with the upstream failure text as its body. */
+  async getUsageEvent(id: number, _replay?: 'calendar') {
+    const key = requestKeyForId(id);
+    if (!key) throw new ApiError('这条记录已不在当前列表中', 404);
+    const detail = await request<RequestDetail>(`/analytics/requests/${encodeURIComponent(key)}`);
+    const error = detail.record.error;
+    const body = error === null || error === undefined ? '' : typeof error === 'string' ? error : JSON.stringify(error, null, 2);
+    return { event: { ...detail.event, fail_body: body, fail_code: undefined as RequestFailureCode | undefined } };
+  },
+  getUsageFacets: (query: string, signal?: AbortSignal) =>
+    request<UsageFacetsResponse>(analyticsPath('/analytics/requests/facets', query), { signal }),
+  getRequestDetail: (requestId: string) => request<RequestDetail>(`/analytics/requests/${encodeURIComponent(requestId)}`),
+  /** The gateway writes request records as it serves them; there is no collector to drain. */
+  /** The gateway records each request as it serves it, so its record pipeline is always current. */
+  async getUsageIngestStatus() {
+    return { enabled: true, healthy: true, collector: { mode: 'inline', running: true }, stats: { pending: 0 } };
+  },
+  async refreshUsageIngest(): Promise<UsageIngestRefresh> {
+    return { enabled: true, synced: true, pending: 0 };
+  },
+
+  /**
+   * The identity directory the shared provider marks read: every channel as a provider, and each
+   * of its upstream keys as one of that provider's credentials.
+   */
+  async getIdentityDirectory(options: { signal?: AbortSignal } = {}): Promise<IdentityDirectoryResponse> {
+    const channels = await request<Channel[]>('/channels', { signal: options.signal });
+    return {
+      providers: channels.map((channel) => {
+        const indexes = [channel.id, ...(channel.upstream_keys ?? []).map((key) => key.id)];
+        return {
+          id: channel.id,
+          family: 'openai-compatibility',
+          name: channel.name,
+          protocol: channel.provider,
+          base_url: channel.base_url,
+          priority: channel.priority,
+          auth_index: channel.id,
+          auth_indexes: indexes,
+          disabled: !channel.enabled,
+          key_configured: channel.has_key,
+        };
+      }),
+      credentials: [],
+      plugins: [],
+      provider_icons: Object.fromEntries(channels.map((channel) => [channel.id, PROVIDER_ICON_IDS[channel.provider] ?? 'OpenAI'])),
+      archived_credentials: [],
+      archived_providers: [],
+      catalog_status: { providers_known: true, credentials_known: true, plugins_known: true },
+    };
+  },
+  customIconURL: (_id: string, _revision?: number) => '',
+  async getCustomIcons(): Promise<never[]> {
+    return [];
+  },
 
   // ── Export ─────────────────────────────────────────────────────────────────
   exportConfigUrl: () => `${ADMIN_PATH}/config/export`,
