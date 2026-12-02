@@ -77,10 +77,11 @@ async fn time_zone(pool: &PgPool, filters: &Filters) -> Result<String> {
     if tz.len() > 64 {
         return Err(Fault::Bad("时区无效"));
     }
-    let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
-        .bind(tz)
-        .fetch_one(pool)
-        .await?;
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+            .bind(tz)
+            .fetch_one(pool)
+            .await?;
     if known || tz == "UTC" {
         Ok(tz.to_owned())
     } else {
@@ -106,12 +107,22 @@ fn millis(filters: &Filters, field: &str) -> Result<Option<i64>> {
     filters
         .get(field)
         .filter(|value| !value.is_empty())
-        .map(|value| value.parse::<i64>().map(|ms| ms.div_euclid(1000)).map_err(|_| Fault::Bad("时间范围无效")))
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .map(|ms| ms.div_euclid(1000))
+                .map_err(|_| Fault::Bad("时间范围无效"))
+        })
         .transpose()
 }
 
 /// Resolves the window a request names: a custom `from`/`to` in epoch milliseconds, or a preset.
-pub(crate) async fn resolve_window(pool: &PgPool, filters: &Filters, default_preset: &str, now: i64) -> Result<Window> {
+pub(crate) async fn resolve_window(
+    pool: &PgPool,
+    filters: &Filters,
+    default_preset: &str,
+    now: i64,
+) -> Result<Window> {
     let tz = time_zone(pool, filters).await?;
     if let Some(from) = millis(filters, "from")? {
         let to = millis(filters, "to")?;
@@ -119,7 +130,13 @@ pub(crate) async fn resolve_window(pool: &PgPool, filters: &Filters, default_pre
         if end <= from {
             return Err(Fault::Bad("时间范围无效"));
         }
-        return Ok(Window { preset: None, from, to: end, open_end: to.is_none(), tz });
+        return Ok(Window {
+            preset: None,
+            from,
+            to: end,
+            open_end: to.is_none(),
+            tz,
+        });
     }
     let preset = filters
         .get("preset")
@@ -138,23 +155,43 @@ pub(crate) async fn resolve_window(pool: &PgPool, filters: &Filters, default_pre
         });
     }
     if let Some(&(_, span)) = SPAN_PRESETS.iter().find(|(name, _)| *name == preset) {
-        return Ok(Window { preset: Some(preset.to_owned()), from: now + 1 - span, to: now + 1, open_end: true, tz });
+        return Ok(Window {
+            preset: Some(preset.to_owned()),
+            from: now + 1 - span,
+            to: now + 1,
+            open_end: true,
+            tz,
+        });
     }
     if preset == "all" {
-        let first: Option<i64> = sqlx::query_scalar("SELECT min(hour) FROM usage_hourly").fetch_one(pool).await?;
+        let first: Option<i64> = sqlx::query_scalar("SELECT min(hour) FROM usage_hourly")
+            .fetch_one(pool)
+            .await?;
         let from = first.unwrap_or(now - 86_400).min(now - 3_600);
-        return Ok(Window { preset: Some("all".into()), from, to: now + 1, open_end: true, tz });
+        return Ok(Window {
+            preset: Some("all".into()),
+            from,
+            to: now + 1,
+            open_end: true,
+            tz,
+        });
     }
     Err(Fault::Bad("时间范围无效"))
 }
 
 /// The window a reading is compared against, and whether it is the same elapsed stretch of the
 /// previous calendar unit rather than a whole one.
-pub(crate) async fn comparison_window(pool: &PgPool, window: &Window, now: i64) -> Result<Option<(i64, i64, bool)>> {
+pub(crate) async fn comparison_window(
+    pool: &PgPool,
+    window: &Window,
+    now: i64,
+) -> Result<Option<(i64, i64, bool)>> {
     match window.preset.as_deref() {
         Some("all") => Ok(None),
         Some(preset) => {
-            if let Some(&(_, unit, shift)) = CALENDAR_PRESETS.iter().find(|(name, ..)| *name == preset) {
+            if let Some(&(_, unit, shift)) =
+                CALENDAR_PRESETS.iter().find(|(name, ..)| *name == preset)
+            {
                 let (from, to) = calendar_bounds(pool, unit, shift - 1, &window.tz).await?;
                 if shift == 0 {
                     let stretch = (now + 1 - window.from).max(1);
@@ -180,7 +217,9 @@ pub(crate) enum Bucket {
     Calendar(&'static str),
 }
 
-const SECOND_BUCKETS: [i64; 11] = [60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200];
+const SECOND_BUCKETS: [i64; 11] = [
+    60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200,
+];
 
 /// The finest bucket that draws a window in at most `points` buckets.
 pub(crate) fn auto_bucket(span: i64, points: i64) -> Bucket {
@@ -220,11 +259,13 @@ impl Bucket {
 
 /// The zone's offset from UTC, in seconds, at instant `at`.
 async fn utc_offset(pool: &PgPool, at: i64, tz: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar("SELECT (extract(epoch FROM to_timestamp($1) AT TIME ZONE $2) - $1)::bigint")
-        .bind(at)
-        .bind(tz)
-        .fetch_one(pool)
-        .await?)
+    Ok(sqlx::query_scalar(
+        "SELECT (extract(epoch FROM to_timestamp($1) AT TIME ZONE $2) - $1)::bigint",
+    )
+    .bind(at)
+    .bind(tz)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// A bucket grid over a window: the bucket kind, the zone it is cut in, and every bucket start.
@@ -236,7 +277,13 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
-    pub(crate) async fn new(pool: &PgPool, bucket: Bucket, from: i64, to: i64, tz: &str) -> Result<Self> {
+    pub(crate) async fn new(
+        pool: &PgPool,
+        bucket: Bucket,
+        from: i64,
+        to: i64,
+        tz: &str,
+    ) -> Result<Self> {
         let offset = utc_offset(pool, from, tz).await?;
         let starts = match bucket {
             Bucket::Secs(secs) => {
@@ -255,11 +302,20 @@ impl Grid {
             .fetch_all(pool)
             .await?,
         };
-        Ok(Self { bucket, tz: tz.to_owned(), offset, starts })
+        Ok(Self {
+            bucket,
+            tz: tz.to_owned(),
+            offset,
+            starts,
+        })
     }
 
     fn index(&self) -> HashMap<i64, usize> {
-        self.starts.iter().enumerate().map(|(i, start)| (*start, i)).collect()
+        self.starts
+            .iter()
+            .enumerate()
+            .map(|(i, start)| (*start, i))
+            .collect()
     }
 
     fn push_expr(&self, query: &mut QueryBuilder<'_, Postgres>) {
@@ -293,7 +349,11 @@ pub(crate) fn key_label(snapshot: &Snapshot, id: &str) -> Option<String> {
     match id {
         "" => Some("控制台".into()),
         "playground" => Some("操练场".into()),
-        _ => snapshot.keys.iter().find(|key| key.id == id).map(|key| key.name.clone()),
+        _ => snapshot
+            .keys
+            .iter()
+            .find(|key| key.id == id)
+            .map(|key| key.name.clone()),
     }
 }
 
@@ -345,7 +405,10 @@ const MEASURE_COLUMNS: &str = "sum(requests), sum(success), sum(input), sum(outp
 
 impl Measures {
     fn read(row: &PgRow, first: usize) -> std::result::Result<Self, sqlx::Error> {
-        let get = |i: usize| row.try_get::<Option<f64>, _>(first + i).map(|v| v.unwrap_or(0.0));
+        let get = |i: usize| {
+            row.try_get::<Option<f64>, _>(first + i)
+                .map(|v| v.unwrap_or(0.0))
+        };
         Ok(Self {
             requests: get(0)?,
             success: get(1)?,
@@ -421,13 +484,21 @@ impl Scope {
 
 /// Whether request logs still cover a window starting at `from`, or it must read the rollups.
 pub(crate) async fn logs_cover(pool: &PgPool, from: i64) -> Result<bool> {
-    let horizon: Option<i64> = sqlx::query_scalar("SELECT min(at) FROM request_logs").fetch_one(pool).await?;
+    let horizon: Option<i64> = sqlx::query_scalar("SELECT min(at) FROM request_logs")
+        .fetch_one(pool)
+        .await?;
     // A log row an hour past `from` still means the logs were never pruned that far: retention cuts
     // whole days, so allow the first hour of slack before falling back to the coarser rollups.
     Ok(horizon.is_some_and(|horizon| horizon <= from + 3_600))
 }
 
-fn push_source(query: &mut QueryBuilder<'_, Postgres>, logs: bool, from: i64, to: i64, scope: &Scope) {
+fn push_source(
+    query: &mut QueryBuilder<'_, Postgres>,
+    logs: bool,
+    from: i64,
+    to: i64,
+    scope: &Scope,
+) {
     if logs {
         query.push(
             "SELECT at AS ts,
@@ -470,7 +541,10 @@ fn push_source(query: &mut QueryBuilder<'_, Postgres>, logs: bool, from: i64, to
                 0::float8 AS latency, 0::float8 AS latency_n, 0::float8 AS ttft, 0::float8 AS ttft_n, 0::float8 AS tps
              FROM usage_hourly WHERE hour >= ",
         );
-        query.push_bind(from.div_euclid(3_600) * 3_600).push(" AND hour < ").push_bind(to);
+        query
+            .push_bind(from.div_euclid(3_600) * 3_600)
+            .push(" AND hour < ")
+            .push_bind(to);
         if let Some(key) = &scope.key_id {
             query.push(" AND key_id = ").push_bind(key.clone());
         }
@@ -524,7 +598,10 @@ pub(crate) async fn aggregate(
     for row in rows {
         let t: Option<i64> = row.try_get(0)?;
         let dims = (0..dims.len())
-            .map(|i| row.try_get::<Option<String>, _>(1 + i).map(Option::unwrap_or_default))
+            .map(|i| {
+                row.try_get::<Option<String>, _>(1 + i)
+                    .map(Option::unwrap_or_default)
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let m = Measures::read(&row, 1 + dims.len())?;
         if m.requests > 0.0 || m.total > 0.0 {
@@ -543,7 +620,11 @@ fn total(groups: &[Group]) -> Measures {
 }
 
 async fn has_usage(pool: &PgPool) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM usage_hourly)").fetch_one(pool).await?)
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM usage_hourly)")
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 fn round2(value: f64) -> f64 {
@@ -564,7 +645,10 @@ pub(crate) async fn dashboard(pool: &PgPool, filters: &Filters, now: i64) -> Res
     }
     let grid = Grid::new(pool, bucket, window.from, window.to, &window.tz).await?;
     let groups = aggregate(pool, logs, window.from, window.to, &scope, Some(&grid), &[]).await?;
-    let by_bucket: HashMap<i64, &Measures> = groups.iter().filter_map(|g| g.t.map(|t| (t, &g.m))).collect();
+    let by_bucket: HashMap<i64, &Measures> = groups
+        .iter()
+        .filter_map(|g| g.t.map(|t| (t, &g.m)))
+        .collect();
     let sum = total(&groups);
     let empty = Measures::default();
     let mut request_series = Vec::with_capacity(grid.starts.len());
@@ -658,10 +742,18 @@ const RANKED_GROUPS: usize = 8;
 
 /// The dashboard's per-model token trend and usage ranking, grouped by the upstream model the
 /// gateway called (`call`), the model the client requested (`model`) or the access key (`client`).
-pub(crate) async fn dashboard_models(pool: &PgPool, filters: &Filters, snapshot: &Snapshot, now: i64) -> Result<Value> {
+pub(crate) async fn dashboard_models(
+    pool: &PgPool,
+    filters: &Filters,
+    snapshot: &Snapshot,
+    now: i64,
+) -> Result<Value> {
     let window = resolve_window(pool, filters, "today", now).await?;
     let scope = Scope::from_filters(filters);
-    let grouping = filters.get("group_by").map(String::as_str).unwrap_or("call");
+    let grouping = filters
+        .get("group_by")
+        .map(String::as_str)
+        .unwrap_or("call");
     let dim = match grouping {
         "call" => Dim::Upstream,
         "model" => Dim::Model,
@@ -678,7 +770,16 @@ pub(crate) async fn dashboard_models(pool: &PgPool, filters: &Filters, snapshot:
     }
     let grid = Grid::new(pool, bucket, window.from, window.to, &window.tz).await?;
     let index = grid.index();
-    let groups = aggregate(pool, logs, window.from, window.to, &scope, Some(&grid), &[dim]).await?;
+    let groups = aggregate(
+        pool,
+        logs,
+        window.from,
+        window.to,
+        &scope,
+        Some(&grid),
+        &[dim],
+    )
+    .await?;
     let mut by_name: BTreeMap<String, (Measures, Vec<f64>)> = BTreeMap::new();
     for group in &groups {
         let entry = by_name
@@ -689,11 +790,15 @@ pub(crate) async fn dashboard_models(pool: &PgPool, filters: &Filters, snapshot:
             entry.1[*i] += group.m.total;
         }
     }
-    let mut ranked: Vec<(String, Measures, Vec<f64>)> = by_name.into_iter().map(|(name, (m, s))| (name, m, s)).collect();
+    let mut ranked: Vec<(String, Measures, Vec<f64>)> = by_name
+        .into_iter()
+        .map(|(name, (m, s))| (name, m, s))
+        .collect();
     ranked.sort_by(|a, b| b.1.total.total_cmp(&a.1.total).then_with(|| a.0.cmp(&b.0)));
     let render = |name: &str, folded: bool, m: &Measures, series: &[f64]| {
         let label = if dim == Dim::Key && !folded {
-            key_label(snapshot, name).unwrap_or_else(|| format!("已删除密钥 {}", &name[..name.len().min(8)]))
+            key_label(snapshot, name)
+                .unwrap_or_else(|| format!("已删除密钥 {}", &name[..name.len().min(8)]))
         } else {
             name.to_owned()
         };
@@ -743,7 +848,11 @@ pub(crate) async fn dashboard_models(pool: &PgPool, filters: &Filters, snapshot:
 
 /// Per-channel and per-upstream-key traffic over the dashboard's window, with the buckets that
 /// served requests for each row's activity strip.
-pub(crate) async fn dashboard_channels(pool: &PgPool, filters: &Filters, now: i64) -> Result<Value> {
+pub(crate) async fn dashboard_channels(
+    pool: &PgPool,
+    filters: &Filters,
+    now: i64,
+) -> Result<Value> {
     let window = resolve_window(pool, filters, "today", now).await?;
     let scope = Scope::from_filters(filters);
     let logs = logs_cover(pool, window.from).await?;
@@ -766,8 +875,30 @@ pub(crate) async fn dashboard_channels(pool: &PgPool, filters: &Filters, now: i6
         }
         by_id
     };
-    let channels = rows(aggregate(pool, logs, window.from, window.to, &scope, Some(&grid), &[Dim::Channel]).await?);
-    let credentials = rows(aggregate(pool, logs, window.from, window.to, &scope, Some(&grid), &[Dim::Credential]).await?);
+    let channels = rows(
+        aggregate(
+            pool,
+            logs,
+            window.from,
+            window.to,
+            &scope,
+            Some(&grid),
+            &[Dim::Channel],
+        )
+        .await?,
+    );
+    let credentials = rows(
+        aggregate(
+            pool,
+            logs,
+            window.from,
+            window.to,
+            &scope,
+            Some(&grid),
+            &[Dim::Credential],
+        )
+        .await?,
+    );
     let mut window_json = window.json();
     window_json["bucket_ms"] = json!(grid.bucket.secs() * 1000);
     window_json["minutes"] = json!(((window.to.min(now + 1) - window.from) / 60).max(1));
@@ -829,7 +960,9 @@ pub(crate) async fn token_heatmap(pool: &PgPool, filters: &Filters, now: i64) ->
     .bind(scope.key_id.as_deref())
     .fetch_all(pool)
     .await?;
-    let first: Option<i64> = sqlx::query_scalar("SELECT min(hour) FROM usage_hourly").fetch_one(pool).await?;
+    let first: Option<i64> = sqlx::query_scalar("SELECT min(hour) FROM usage_hourly")
+        .fetch_one(pool)
+        .await?;
     Ok(json!({
         "as_of_ms": now * 1000,
         "timezone": tz,
@@ -851,31 +984,63 @@ pub(crate) async fn token_heatmap(pool: &PgPool, filters: &Filters, now: i64) ->
 }
 
 const CUBE_COLUMNS: [&str; 23] = [
-    "bucket", "key", "call_point", "model", "provider", "credential", "requests", "failures", "input_tokens",
-    "output_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens",
-    "net_tokens", "latency_sum_ms", "ttft_sum_ms", "ttft_count", "cost_nanos", "priced_requests", "costed_requests",
+    "bucket",
+    "key",
+    "call_point",
+    "model",
+    "provider",
+    "credential",
+    "requests",
+    "failures",
+    "input_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "cached_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+    "total_tokens",
+    "net_tokens",
+    "latency_sum_ms",
+    "ttft_sum_ms",
+    "ttft_count",
+    "cost_nanos",
+    "priced_requests",
+    "costed_requests",
     "peak_tps_milli",
 ];
 
-const CUBE_DIMS: [Dim; 5] = [Dim::Key, Dim::Model, Dim::Upstream, Dim::Channel, Dim::Credential];
+const CUBE_DIMS: [Dim; 5] = [
+    Dim::Key,
+    Dim::Model,
+    Dim::Upstream,
+    Dim::Channel,
+    Dim::Credential,
+];
 
 fn insights_bucket(filters: &Filters, span: i64) -> Result<Bucket> {
-    Ok(match filters.get("bucket").map(String::as_str).unwrap_or("auto") {
-        "auto" | "" if span <= 2 * 86_400 => Bucket::Secs(3_600),
-        "auto" | "" if span <= 92 * 86_400 => Bucket::Calendar("day"),
-        "auto" | "" if span <= 2 * 366 * 86_400 => Bucket::Calendar("week"),
-        "auto" | "" => Bucket::Calendar("month"),
-        "hour" => Bucket::Secs(3_600),
-        "day" => Bucket::Calendar("day"),
-        "week" => Bucket::Calendar("week"),
-        "month" => Bucket::Calendar("month"),
-        _ => return Err(Fault::Bad("时间粒度无效")),
-    })
+    Ok(
+        match filters.get("bucket").map(String::as_str).unwrap_or("auto") {
+            "auto" | "" if span <= 2 * 86_400 => Bucket::Secs(3_600),
+            "auto" | "" if span <= 92 * 86_400 => Bucket::Calendar("day"),
+            "auto" | "" if span <= 2 * 366 * 86_400 => Bucket::Calendar("week"),
+            "auto" | "" => Bucket::Calendar("month"),
+            "hour" => Bucket::Secs(3_600),
+            "day" => Bucket::Calendar("day"),
+            "week" => Bucket::Calendar("week"),
+            "month" => Bucket::Calendar("month"),
+            _ => return Err(Fault::Bad("时间粒度无效")),
+        },
+    )
 }
 
 /// The Insights cube: every dimension tuple's usage per bucket, for the window and the period
 /// before it, with dictionary-encoded dimension values.
-pub(crate) async fn insights_cube(pool: &PgPool, filters: &Filters, snapshot: &Snapshot, now: i64) -> Result<Value> {
+pub(crate) async fn insights_cube(
+    pool: &PgPool,
+    filters: &Filters,
+    snapshot: &Snapshot,
+    now: i64,
+) -> Result<Value> {
     let window = resolve_window(pool, filters, "7d", now).await?;
     let scope = Scope::from_filters(filters);
     let mut bucket = insights_bucket(filters, window.to - window.from)?;
@@ -884,13 +1049,25 @@ pub(crate) async fn insights_cube(pool: &PgPool, filters: &Filters, snapshot: &S
     }
     let logs = logs_cover(pool, window.from).await?;
     let grid = Grid::new(pool, bucket, window.from, window.to, &window.tz).await?;
-    let groups = aggregate(pool, logs, window.from, window.to, &scope, Some(&grid), &CUBE_DIMS).await?;
+    let groups = aggregate(
+        pool,
+        logs,
+        window.from,
+        window.to,
+        &scope,
+        Some(&grid),
+        &CUBE_DIMS,
+    )
+    .await?;
     let compare = comparison_window(pool, &window, now).await?;
     let (previous, previous_grid) = match compare {
         Some((from, to, _)) => {
             let logs = logs_cover(pool, from).await?;
             let grid = Grid::new(pool, bucket, from, to, &window.tz).await?;
-            (aggregate(pool, logs, from, to, &scope, Some(&grid), &CUBE_DIMS).await?, Some(grid))
+            (
+                aggregate(pool, logs, from, to, &scope, Some(&grid), &CUBE_DIMS).await?,
+                Some(grid),
+            )
         }
         None => (Vec::new(), None),
     };
@@ -941,7 +1118,10 @@ pub(crate) async fn insights_cube(pool: &PgPool, filters: &Filters, snapshot: &S
             .collect()
     };
     let rows = encode_rows(&groups, &grid);
-    let previous_rows = previous_grid.as_ref().map(|grid| encode_rows(&previous, grid)).unwrap_or_default();
+    let previous_rows = previous_grid
+        .as_ref()
+        .map(|grid| encode_rows(&previous, grid))
+        .unwrap_or_default();
     let [keys, call_points, models, providers, credentials] = dictionaries;
     Ok(json!({
         "window": {
@@ -1018,7 +1198,6 @@ pub(crate) async fn insights_rhythm(pool: &PgPool, filters: &Filters, now: i64) 
     }))
 }
 
-
 /// A request-list query: every value of every parameter, since list filters repeat a key to mean
 /// "any of these".
 pub(crate) struct ListQuery {
@@ -1036,11 +1215,19 @@ impl ListQuery {
     }
 
     fn all(&self, key: &str) -> Vec<String> {
-        self.pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect()
+        self.pairs
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .collect()
     }
 
     fn one(&self, key: &str) -> Option<&str> {
-        self.pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     fn filters(&self) -> Filters {
@@ -1048,7 +1235,9 @@ impl ListQuery {
     }
 
     fn number(&self, key: &str) -> Result<Option<f64>> {
-        self.one(key).map(|v| v.parse::<f64>().map_err(|_| Fault::Bad("筛选条件无效"))).transpose()
+        self.one(key)
+            .map(|v| v.parse::<f64>().map_err(|_| Fault::Bad("筛选条件无效")))
+            .transpose()
     }
 }
 
@@ -1056,25 +1245,47 @@ impl ListQuery {
 /// the gateway called; `model_alias` is the model the client asked for.
 const LIST_FILTERS: [(&str, &str); 7] = [
     ("model", "coalesce(data->>'upstream_model', data->>'model')"),
-    ("response_model", "coalesce(data->>'upstream_model', data->>'model')"),
+    (
+        "response_model",
+        "coalesce(data->>'upstream_model', data->>'model')",
+    ),
     ("model_alias", "data->>'model'"),
     ("provider", "data->>'channel_id'"),
-    ("auth_index", "coalesce(data->>'upstream_key_id', data->>'channel_id')"),
+    (
+        "auth_index",
+        "coalesce(data->>'upstream_key_id', data->>'channel_id')",
+    ),
     ("api_key", "coalesce(data->>'key_id', '')"),
     ("executor", "data->>'api'"),
 ];
 
-fn push_list_filters(query: &mut QueryBuilder<'_, Postgres>, list: &ListQuery, window: &Window) -> Result<()> {
-    query.push(" WHERE at >= ").push_bind(window.from).push(" AND at < ").push_bind(window.to);
+fn push_list_filters(
+    query: &mut QueryBuilder<'_, Postgres>,
+    list: &ListQuery,
+    window: &Window,
+) -> Result<()> {
+    query
+        .push(" WHERE at >= ")
+        .push_bind(window.from)
+        .push(" AND at < ")
+        .push_bind(window.to);
     for (key, column) in LIST_FILTERS {
         let values = list.all(key);
         if !values.is_empty() {
-            query.push(" AND ").push(column).push(" = ANY(").push_bind(values).push(")");
+            query
+                .push(" AND ")
+                .push(column)
+                .push(" = ANY(")
+                .push_bind(values)
+                .push(")");
         }
     }
     let sources = list.all("source");
     if !sources.is_empty() {
-        query.push(" AND coalesce(data->>'origin', 'openai') = ANY(").push_bind(sources).push(")");
+        query
+            .push(" AND coalesce(data->>'origin', 'openai') = ANY(")
+            .push_bind(sources)
+            .push(")");
     }
     match list.one("result") {
         Some("success") => {
@@ -1123,14 +1334,29 @@ fn push_list_filters(query: &mut QueryBuilder<'_, Postgres>, list: &ListQuery, w
     }
     for (key, column) in [("request_id", "request_id"), ("endpoint", "data->>'api'")] {
         if let Some(value) = list.one(key) {
-            query.push(" AND ").push(column).push(" ILIKE ").push_bind(format!("%{value}%"));
+            query
+                .push(" AND ")
+                .push(column)
+                .push(" ILIKE ")
+                .push_bind(format!("%{value}%"));
         }
     }
     if let Some(q) = list.one("q").map(str::trim).filter(|q| !q.is_empty()) {
         let pattern = format!("%{q}%");
-        query.push(" AND (request_id ILIKE ").push_bind(pattern.clone());
-        for column in ["data->>'model'", "data->>'upstream_model'", "data->>'upstream_request_id'", "data->>'error'"] {
-            query.push(" OR ").push(column).push(" ILIKE ").push_bind(pattern.clone());
+        query
+            .push(" AND (request_id ILIKE ")
+            .push_bind(pattern.clone());
+        for column in [
+            "data->>'model'",
+            "data->>'upstream_model'",
+            "data->>'upstream_request_id'",
+            "data->>'error'",
+        ] {
+            query
+                .push(" OR ")
+                .push(column)
+                .push(" ILIKE ")
+                .push_bind(pattern.clone());
         }
         query.push(")");
     }
@@ -1167,7 +1393,10 @@ fn usage_event(data: &Value, snapshot: &Snapshot) -> Value {
     let key_id = text("key_id");
     let channel_id = text("channel_id");
     let upstream_key = data["upstream_key_id"].as_str().unwrap_or(channel_id);
-    let model = data["upstream_model"].as_str().filter(|m| !m.is_empty()).unwrap_or(text("model"));
+    let model = data["upstream_model"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .unwrap_or(text("model"));
     let failed = text("outcome") != "success";
     let input = number(&usage["input_tokens"]);
     let output = number(&usage["output_tokens"]);
@@ -1214,14 +1443,31 @@ fn usage_event(data: &Value, snapshot: &Snapshot) -> Value {
 }
 
 /// One page of the request list, newest first, in the shape the console's request list reads.
-pub(crate) async fn requests(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+pub(crate) async fn requests(
+    pool: &PgPool,
+    raw: Option<&str>,
+    snapshot: &Snapshot,
+    now: i64,
+) -> Result<Value> {
     let list = ListQuery::parse(raw);
     let window = resolve_window(pool, &list.filters(), "1h", now).await?;
-    let limit = list.one("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(100).clamp(1, 500);
-    let offset = list.one("cursor").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
+    let limit = list
+        .one("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let offset = list
+        .one("cursor")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
     let mut query = QueryBuilder::new("SELECT data FROM request_logs");
     push_list_filters(&mut query, &list, &window)?;
-    query.push(" ORDER BY at DESC, request_id DESC LIMIT ").push_bind(limit + 1).push(" OFFSET ").push_bind(offset);
+    query
+        .push(" ORDER BY at DESC, request_id DESC LIMIT ")
+        .push_bind(limit + 1)
+        .push(" OFFSET ")
+        .push_bind(offset);
     let mut rows: Vec<Value> = query.build_query_scalar().fetch_all(pool).await?;
     let has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
@@ -1243,32 +1489,53 @@ pub(crate) async fn requests(pool: &PgPool, raw: Option<&str>, snapshot: &Snapsh
 }
 
 /// One stored request in the request list's shape, with the gateway's own record beside it.
-pub(crate) async fn request_detail(pool: &PgPool, request_id: &str, snapshot: &Snapshot) -> Result<Option<Value>> {
-    let row: Option<Value> = sqlx::query_scalar("SELECT data FROM request_logs WHERE request_id = $1")
-        .bind(request_id)
-        .fetch_optional(pool)
-        .await?;
+pub(crate) async fn request_detail(
+    pool: &PgPool,
+    request_id: &str,
+    snapshot: &Snapshot,
+) -> Result<Option<Value>> {
+    let row: Option<Value> =
+        sqlx::query_scalar("SELECT data FROM request_logs WHERE request_id = $1")
+            .bind(request_id)
+            .fetch_optional(pool)
+            .await?;
     Ok(row.map(|data| json!({"event": usage_event(&data, snapshot), "record": data})))
 }
 
 /// The values each list filter can take within the window, with how many requests carry each.
-pub(crate) async fn request_facets(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+pub(crate) async fn request_facets(
+    pool: &PgPool,
+    raw: Option<&str>,
+    snapshot: &Snapshot,
+    now: i64,
+) -> Result<Value> {
     let list = ListQuery::parse(raw);
     let window = resolve_window(pool, &list.filters(), "1h", now).await?;
     let mut facets = serde_json::Map::new();
     let columns = [
-        ("models", "coalesce(data->>'upstream_model', data->>'model')"),
+        (
+            "models",
+            "coalesce(data->>'upstream_model', data->>'model')",
+        ),
         ("model_aliases", "data->>'model'"),
         ("providers", "data->>'channel_id'"),
-        ("auth_indexes", "coalesce(data->>'upstream_key_id', data->>'channel_id')"),
+        (
+            "auth_indexes",
+            "coalesce(data->>'upstream_key_id', data->>'channel_id')",
+        ),
         ("api_group_keys", "coalesce(data->>'key_id', '')"),
         ("sources", "coalesce(data->>'origin', 'openai')"),
         ("executors", "data->>'api'"),
     ];
     for (name, column) in columns {
         let mut query = QueryBuilder::new("SELECT ");
-        query.push(column).push(" AS value, count(*) FROM request_logs WHERE at >= ");
-        query.push_bind(window.from).push(" AND at < ").push_bind(window.to);
+        query
+            .push(column)
+            .push(" AS value, count(*) FROM request_logs WHERE at >= ");
+        query
+            .push_bind(window.from)
+            .push(" AND at < ")
+            .push_bind(window.to);
         query.push(" GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 200");
         let rows: Vec<(Option<String>, i64)> = query.build_query_as().fetch_all(pool).await?;
         let values: Vec<Value> = rows
@@ -1286,7 +1553,12 @@ pub(crate) async fn request_facets(pool: &PgPool, raw: Option<&str>, snapshot: &
             .collect();
         facets.insert(name.into(), Value::Array(values));
     }
-    for name in ["auth_types", "reasoning_efforts", "service_tiers", "resolved_service_tiers"] {
+    for name in [
+        "auth_types",
+        "reasoning_efforts",
+        "service_tiers",
+        "resolved_service_tiers",
+    ] {
         facets.insert(name.into(), json!([]));
     }
     let bucket = auto_bucket(window.to - window.from, 120);
@@ -1295,7 +1567,6 @@ pub(crate) async fn request_facets(pool: &PgPool, raw: Option<&str>, snapshot: &
         "facets": facets,
     }))
 }
-
 
 /// The log column a trends grouping reads, and how its ids are named.
 fn trend_dimension(group_by: &str) -> Result<&'static str> {
@@ -1311,13 +1582,20 @@ fn trend_dimension(group_by: &str) -> Result<&'static str> {
 
 fn group_name(group_by: &str, id: &str, snapshot: &Snapshot) -> Value {
     let label = match group_by {
-        "key" => key_label(snapshot, id).unwrap_or_else(|| format!("已删除密钥 {}", &id[..id.len().min(8)])),
+        "key" => key_label(snapshot, id)
+            .unwrap_or_else(|| format!("已删除密钥 {}", &id[..id.len().min(8)])),
         "provider" => snapshot
             .channels
             .iter()
             .find(|channel| channel.id == id)
             .map(|channel| channel.name.clone())
-            .unwrap_or_else(|| if id.is_empty() { "未路由".into() } else { format!("已删除渠道 {}", &id[..id.len().min(8)]) }),
+            .unwrap_or_else(|| {
+                if id.is_empty() {
+                    "未路由".into()
+                } else {
+                    format!("已删除渠道 {}", &id[..id.len().min(8)])
+                }
+            }),
         "credential" => snapshot
             .channels
             .iter()
@@ -1329,10 +1607,32 @@ fn group_name(group_by: &str, id: &str, snapshot: &Snapshot) -> Value {
                     .upstream_keys
                     .iter()
                     .find(|key| key.id == id)
-                    .map(|key| format!("{}（{}）", channel.name, if key.name.is_empty() { &key.id } else { &key.name }))
+                    .map(|key| {
+                        format!(
+                            "{}（{}）",
+                            channel.name,
+                            if key.name.is_empty() {
+                                &key.id
+                            } else {
+                                &key.name
+                            }
+                        )
+                    })
             })
-            .unwrap_or_else(|| if id.is_empty() { "未路由".into() } else { id.to_owned() }),
-        _ => if id.is_empty() { "未记录".into() } else { id.to_owned() },
+            .unwrap_or_else(|| {
+                if id.is_empty() {
+                    "未路由".into()
+                } else {
+                    id.to_owned()
+                }
+            }),
+        _ => {
+            if id.is_empty() {
+                "未记录".into()
+            } else {
+                id.to_owned()
+            }
+        }
     };
     let mut name = json!({"id": id, "label": label});
     if group_by == "key" {
@@ -1446,20 +1746,39 @@ async fn trend_cells(
 
 /// The trends page's usage read: cumulative net tokens against the previous period, each group's
 /// share per bucket, and the groups that moved most.
-pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+pub(crate) async fn trends_usage(
+    pool: &PgPool,
+    raw: Option<&str>,
+    snapshot: &Snapshot,
+    now: i64,
+) -> Result<Value> {
     let list = ListQuery::parse(raw);
     let filters = list.filters();
     let window = resolve_window(pool, &filters, "7d", now).await?;
     let group_by = list.one("group_by").unwrap_or("model").to_owned();
     let dimension = trend_dimension(&group_by)?;
-    let grid = Grid::new(pool, insights_bucket(&filters, window.to - window.from)?, window.from, window.to, &window.tz).await?;
+    let grid = Grid::new(
+        pool,
+        insights_bucket(&filters, window.to - window.from)?,
+        window.from,
+        window.to,
+        &window.tz,
+    )
+    .await?;
     let cells = trend_cells(pool, &list, &window, &grid, dimension).await?;
     let compare = comparison_window(pool, &window, now).await?;
     let (previous, previous_grid) = match compare {
         Some((from, to, _)) => {
-            let previous_window = Window { from, to, ..window.clone() };
+            let previous_window = Window {
+                from,
+                to,
+                ..window.clone()
+            };
             let grid = Grid::new(pool, grid.bucket, from, to, &window.tz).await?;
-            (trend_cells(pool, &list, &previous_window, &grid, dimension).await?, Some(grid))
+            (
+                trend_cells(pool, &list, &previous_window, &grid, dimension).await?,
+                Some(grid),
+            )
         }
         None => (Vec::new(), None),
     };
@@ -1471,12 +1790,18 @@ pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Sn
         totals.add(cell);
         let Some(&i) = index.get(t) else { continue };
         per_bucket[i].add(cell);
-        let entry = per_group.entry(group.clone()).or_insert_with(|| (TrendCell::default(), vec![TrendCell::default(); grid.starts.len()]));
+        let entry = per_group.entry(group.clone()).or_insert_with(|| {
+            (
+                TrendCell::default(),
+                vec![TrendCell::default(); grid.starts.len()],
+            )
+        });
         entry.0.add(cell);
         entry.1[i].add(cell);
     }
     let mut previous_total = TrendCell::default();
-    let mut previous_buckets = vec![TrendCell::default(); previous_grid.as_ref().map_or(0, |g| g.starts.len())];
+    let mut previous_buckets =
+        vec![TrendCell::default(); previous_grid.as_ref().map_or(0, |g| g.starts.len())];
     let mut previous_groups: HashMap<String, TrendCell> = HashMap::new();
     if let Some(previous_grid) = &previous_grid {
         let previous_index = previous_grid.index();
@@ -1511,7 +1836,8 @@ pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Sn
                 bucket["cache_rate"] = json!((cell.cached / cell.input * 100.0).min(99.9));
             }
             if cell.output > 0.0 {
-                bucket["reasoning_share"] = json!((cell.reasoning / cell.output * 100.0).min(100.0));
+                bucket["reasoning_share"] =
+                    json!((cell.reasoning / cell.output * 100.0).min(100.0));
             }
             if let Some(prev) = previous_buckets.get(i) {
                 previous_cumulative.add(prev);
@@ -1525,10 +1851,15 @@ pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Sn
             bucket
         })
         .collect();
-    let mut ranked: Vec<(String, TrendCell, Vec<TrendCell>)> = per_group.into_iter().map(|(g, (c, b))| (g, c, b)).collect();
+    let mut ranked: Vec<(String, TrendCell, Vec<TrendCell>)> =
+        per_group.into_iter().map(|(g, (c, b))| (g, c, b)).collect();
     ranked.sort_by(|a, b| b.1.net().total_cmp(&a.1.net()).then_with(|| a.0.cmp(&b.0)));
     let series_of = |id: &str, folded: bool, cell: &TrendCell, buckets: &[TrendCell]| {
-        let mut value = if folded { json!({"id": "", "label": "其他"}) } else { group_name(&group_by, id, snapshot) };
+        let mut value = if folded {
+            json!({"id": "", "label": "其他"})
+        } else {
+            group_name(&group_by, id, snapshot)
+        };
         let measures = cell.measures();
         for (k, v) in measures.as_object().unwrap() {
             value[k] = v.clone();
@@ -1547,7 +1878,11 @@ pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Sn
             .collect::<Vec<_>>());
         value
     };
-    let mut series: Vec<Value> = ranked.iter().take(RANKED_GROUPS).map(|(id, c, b)| series_of(id, false, c, b)).collect();
+    let mut series: Vec<Value> = ranked
+        .iter()
+        .take(RANKED_GROUPS)
+        .map(|(id, c, b)| series_of(id, false, c, b))
+        .collect();
     if ranked.len() > RANKED_GROUPS {
         let mut rest = TrendCell::default();
         let mut rest_buckets = vec![TrendCell::default(); grid.starts.len()];
@@ -1569,10 +1904,15 @@ pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Sn
         }
     }
     for id in ids {
-        let current = ranked.iter().find(|(g, ..)| g == id).map(|(_, c, _)| c.clone()).unwrap_or_default();
+        let current = ranked
+            .iter()
+            .find(|(g, ..)| g == id)
+            .map(|(_, c, _)| c.clone())
+            .unwrap_or_default();
         let before = previous_groups.get(id).cloned().unwrap_or_default();
         let delta = current.net() - before.net();
-        let z = (current.requests - before.requests) / (current.requests + before.requests).max(1.0).sqrt();
+        let z = (current.requests - before.requests)
+            / (current.requests + before.requests).max(1.0).sqrt();
         let status = if before.requests == 0.0 && current.requests > 0.0 {
             "new"
         } else if z.abs() < 1.0 {
@@ -1597,8 +1937,16 @@ pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Sn
         movers.push(item);
     }
     let delta_of = |item: &Value| item["delta_net_tokens"].as_f64().unwrap_or(0.0);
-    let mut risers: Vec<Value> = movers.iter().filter(|m| delta_of(m) > 0.0 && m["status"] != "quiet").cloned().collect();
-    let mut fallers: Vec<Value> = movers.iter().filter(|m| delta_of(m) < 0.0 && m["status"] != "quiet").cloned().collect();
+    let mut risers: Vec<Value> = movers
+        .iter()
+        .filter(|m| delta_of(m) > 0.0 && m["status"] != "quiet")
+        .cloned()
+        .collect();
+    let mut fallers: Vec<Value> = movers
+        .iter()
+        .filter(|m| delta_of(m) < 0.0 && m["status"] != "quiet")
+        .cloned()
+        .collect();
     risers.sort_by(|a, b| delta_of(b).total_cmp(&delta_of(a)));
     fallers.sort_by(|a, b| delta_of(a).total_cmp(&delta_of(b)));
     risers.truncate(5);
@@ -1624,8 +1972,10 @@ pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Sn
     ] {
         totals_json[k] = json!(v);
     }
-    totals_json["cache_rate"] = json!((totals.input > 0.0).then(|| (totals.cached / totals.input * 100.0).min(99.9)));
-    totals_json["reasoning_share"] = json!((totals.output > 0.0).then(|| totals.reasoning / totals.output * 100.0));
+    totals_json["cache_rate"] =
+        json!((totals.input > 0.0).then(|| (totals.cached / totals.input * 100.0).min(99.9)));
+    totals_json["reasoning_share"] =
+        json!((totals.output > 0.0).then(|| totals.reasoning / totals.output * 100.0));
     let compare_totals = compare.map(|_| {
         let mut value = previous_total.measures();
         value["baseline_requests"] = json!(previous_total.requests);
@@ -1686,14 +2036,26 @@ fn telemetry_summary(row: &PgRow, first: usize) -> std::result::Result<Value, sq
 
 /// The trends page's telemetry read: streaming speed, latency percentiles and failures, for the
 /// window, per bucket and per group, with a sample of individual requests for the scatter plot.
-pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+pub(crate) async fn trends_telemetry(
+    pool: &PgPool,
+    raw: Option<&str>,
+    snapshot: &Snapshot,
+    now: i64,
+) -> Result<Value> {
     let list = ListQuery::parse(raw);
     let filters = list.filters();
     let window = resolve_window(pool, &filters, "7d", now).await?;
     let group_by = list.one("group_by").unwrap_or("model").to_owned();
     let dimension = trend_dimension(&group_by)?;
     let include_ttft = list.one("tps_mode") == Some("include_ttft");
-    let grid = Grid::new(pool, insights_bucket(&filters, window.to - window.from)?, window.from, window.to, &window.tz).await?;
+    let grid = Grid::new(
+        pool,
+        insights_bucket(&filters, window.to - window.from)?,
+        window.from,
+        window.to,
+        &window.tz,
+    )
+    .await?;
     let tps = if include_ttft {
         "CASE WHEN (data->'usage'->>'output_tokens')::float8 > 0 AND (data->>'elapsed_ms')::float8 > 0
               THEN (data->'usage'->>'output_tokens')::float8 / ((data->>'elapsed_ms')::float8 / 1000.0) END"
@@ -1703,10 +2065,14 @@ pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot:
               THEN (data->'usage'->>'output_tokens')::float8 / (((data->>'elapsed_ms')::float8 - (data->>'ttft_ms')::float8) / 1000.0) END"
     };
     let mut query = QueryBuilder::new("WITH src AS (SELECT at AS ts, data, ");
-    query.push(tps).push(" AS tps, (data->>'ttft_ms')::float8 AS ttft, (data->>'elapsed_ms')::float8 AS latency, ");
+    query.push(tps).push(
+        " AS tps, (data->>'ttft_ms')::float8 AS ttft, (data->>'elapsed_ms')::float8 AS latency, ",
+    );
     query.push(dimension).push(" AS g FROM request_logs");
     push_list_filters(&mut query, &list, &window)?;
-    query.push(") SELECT grouping(t)::int, grouping(g)::int, t, g, ").push(TELEMETRY_COLUMNS);
+    query
+        .push(") SELECT grouping(t)::int, grouping(g)::int, t, g, ")
+        .push(TELEMETRY_COLUMNS);
     query.push(" FROM (SELECT *, ");
     grid.push_expr(&mut query);
     query.push(" AS t FROM src) AS bucketed GROUP BY GROUPING SETS ((), (t), (g), (t, g))");
@@ -1725,10 +2091,19 @@ pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot:
                 value["start_ms"] = json!(t.unwrap_or_default() * 1000);
                 buckets.push(value);
             }
-            (1, 0) => groups.entry(g.unwrap_or_default()).or_insert_with(|| (Value::Null, Vec::new())).0 = value,
+            (1, 0) => {
+                groups
+                    .entry(g.unwrap_or_default())
+                    .or_insert_with(|| (Value::Null, Vec::new()))
+                    .0 = value
+            }
             _ => {
                 value["start_ms"] = json!(t.unwrap_or_default() * 1000);
-                groups.entry(g.unwrap_or_default()).or_insert_with(|| (Value::Null, Vec::new())).1.push(value);
+                groups
+                    .entry(g.unwrap_or_default())
+                    .or_insert_with(|| (Value::Null, Vec::new()))
+                    .1
+                    .push(value);
             }
         }
     }
@@ -1741,8 +2116,14 @@ pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot:
         });
     }
     buckets.sort_by_key(|b| b["start_ms"].as_i64());
-    let mut ranked: Vec<(String, Value, Vec<Value>)> = groups.into_iter().map(|(g, (s, b))| (g, s, b)).collect();
-    ranked.sort_by(|a, b| b.1["total_requests"].as_f64().unwrap_or(0.0).total_cmp(&a.1["total_requests"].as_f64().unwrap_or(0.0)));
+    let mut ranked: Vec<(String, Value, Vec<Value>)> =
+        groups.into_iter().map(|(g, (s, b))| (g, s, b)).collect();
+    ranked.sort_by(|a, b| {
+        b.1["total_requests"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&a.1["total_requests"].as_f64().unwrap_or(0.0))
+    });
     let series: Vec<Value> = ranked
         .iter()
         .take(RANKED_GROUPS)
@@ -1757,10 +2138,17 @@ pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot:
             value
         })
         .collect();
-    let names: Vec<Value> = ranked.iter().map(|(id, ..)| group_name(&group_by, id, snapshot)).collect();
+    let names: Vec<Value> = ranked
+        .iter()
+        .map(|(id, ..)| group_name(&group_by, id, snapshot))
+        .collect();
 
     let mut scatter_query = QueryBuilder::new("SELECT at, data, ");
-    scatter_query.push(tps).push(" AS tps, ").push(dimension).push(" FROM request_logs");
+    scatter_query
+        .push(tps)
+        .push(" AS tps, ")
+        .push(dimension)
+        .push(" FROM request_logs");
     push_list_filters(&mut scatter_query, &list, &window)?;
     scatter_query.push(" ORDER BY random() LIMIT 600");
     let sample = scatter_query.build().fetch_all(pool).await?;
@@ -1802,7 +2190,8 @@ pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot:
         let model: String = row.try_get(0)?;
         let channel: String = row.try_get(1)?;
         let get = |i: usize| row.try_get::<Option<f64>, _>(i).map(|v| v.unwrap_or(0.0));
-        let (total, failed, limited, server, truncated) = (get(2)?, get(3)?, get(4)?, get(5)?, get(6)?);
+        let (total, failed, limited, server, truncated) =
+            (get(2)?, get(3)?, get(4)?, get(5)?, get(6)?);
         let last: Option<i64> = row.try_get(7)?;
         failure_groups.push(json!({
             "model": model,
@@ -1821,7 +2210,9 @@ pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot:
             "last_failed_at_ms": last.map(|at| at * 1000),
         }));
     }
-    let horizon: Option<i64> = sqlx::query_scalar("SELECT min(at) FROM request_logs").fetch_one(pool).await?;
+    let horizon: Option<i64> = sqlx::query_scalar("SELECT min(at) FROM request_logs")
+        .fetch_one(pool)
+        .await?;
     Ok(json!({
         "window": insights_window_json(&window, &grid),
         "tps_mode": if include_ttft { "include_ttft" } else { "exclude_ttft" },
@@ -1854,12 +2245,21 @@ mod tests {
         assert_eq!(auto_bucket(30 * 86_400, 120), Bucket::Secs(21_600));
         assert_eq!(auto_bucket(90 * 86_400, 120), Bucket::Calendar("day"));
         assert_eq!(auto_bucket(2 * 365 * 86_400, 120), Bucket::Calendar("week"));
-        assert_eq!(auto_bucket(3 * 365 * 86_400, 120), Bucket::Calendar("month"));
+        assert_eq!(
+            auto_bucket(3 * 365 * 86_400, 120),
+            Bucket::Calendar("month")
+        );
     }
 
     #[test]
     fn net_tokens_leave_out_cache_traffic() {
-        let m = Measures { input: 1_000.0, cached: 600.0, cache_write: 100.0, output: 50.0, ..Measures::default() };
+        let m = Measures {
+            input: 1_000.0,
+            cached: 600.0,
+            cache_write: 100.0,
+            output: 50.0,
+            ..Measures::default()
+        };
         assert_eq!(m.net(), 350.0);
         assert_eq!(m.cache_rate(), Some(60.0));
     }

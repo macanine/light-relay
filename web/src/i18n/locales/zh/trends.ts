@@ -8,7 +8,7 @@ export default {
   'trends.folded': '其他',
   'trends.group_label': '分组',
   'trends.group.model': '模型',
-  'trends.group.key': '客户端密钥',
+  'trends.group.key': '访问密钥',
   'trends.group.client_agent': '客户端程序',
   'trends.group.provider': '渠道',
   'trends.group.credential': '上游密钥',

@@ -1,7 +1,7 @@
 export default {
-  'dash.loading': '正在读取 CPA 管理数据',
+  'dash.loading': '正在读取网关数据',
   'dash.error_title': '无法读取管理概览',
-  'dash.error_desc': 'Oh My CPA 无法连接管理服务，请检查 CPA 实例配置。',
+  'dash.error_desc': '无法读取网关统计，请检查网关与数据库是否正常运行。',
   'dash.partial_title': '概览部分数据不可用',
   'dash.success_n': '成功 {n}',
   'dash.failure_n': '失败 {n}',
@@ -97,7 +97,7 @@ export default {
   'dash.cost_partial_note': '部分请求发生时没有价格，金额不包含这些请求',
   'dash.calendar_quiet': '当前周期尚无请求记录。',
   'dash.empty_title': '尚未捕获任何请求记录',
-  'dash.empty_desc': '发送一次代理请求，或确认 CPA 已开启 usage-statistics-enabled。',
+  'dash.empty_desc': '通过网关发送一次请求后，这里会显示用量。',
   'dash.providers': '渠道活动',
   'dash.providers_type_oauth': 'OAuth',
   'dash.providers_status_disabled': '已停用',
