@@ -317,7 +317,7 @@ export function ChannelEditorDrawer({ open, channel, onClose }: ChannelEditorDra
         <section className="flex flex-col gap-4">
           <SectionHeading level="group" as="h3" title="调度" />
           <div className="grid grid-cols-2 gap-4 max-sm:grid-cols-1">
-            <Field label="优先级" extra="数字越小越先使用">
+            <Field label="优先级" extra="数字越大越先使用">
               <NumberInput value={draft.priority} min={0} onChange={(value) => set('priority', value ?? 0)} />
             </Field>
             <Field label="权重" extra="同优先级内按权重分流">

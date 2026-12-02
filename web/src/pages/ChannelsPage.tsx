@@ -85,7 +85,7 @@ export const ChannelsPage: React.FC = () => {
   const visible = rows
     .filter((row) => status === 'all' || row.state.key === status)
     .filter((row) => !needle || [row.channel.name, row.channel.base_url, ...catalogModels(row.channel.catalog)].some((text) => text.toLowerCase().includes(needle)))
-    .sort((a, b) => a.channel.priority - b.channel.priority || (b.traffic?.total ?? 0) - (a.traffic?.total ?? 0));
+    .sort((a, b) => b.channel.priority - a.channel.priority || (b.traffic?.total ?? 0) - (a.traffic?.total ?? 0));
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['channels'] });
