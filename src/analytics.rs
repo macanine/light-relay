@@ -288,6 +288,15 @@ impl Grid {
     }
 }
 
+/// The display name of a request's key: an access key's own name, or the console's own callers.
+pub(crate) fn key_label(snapshot: &Snapshot, id: &str) -> Option<String> {
+    match id {
+        "" => Some("控制台".into()),
+        "playground" => Some("操练场".into()),
+        _ => snapshot.keys.iter().find(|key| key.id == id).map(|key| key.name.clone()),
+    }
+}
+
 /// The dimensions a reading can be grouped by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Dim {
@@ -682,14 +691,9 @@ pub(crate) async fn dashboard_models(pool: &PgPool, filters: &Filters, snapshot:
     }
     let mut ranked: Vec<(String, Measures, Vec<f64>)> = by_name.into_iter().map(|(name, (m, s))| (name, m, s)).collect();
     ranked.sort_by(|a, b| b.1.total.total_cmp(&a.1.total).then_with(|| a.0.cmp(&b.0)));
-    let key_names: HashMap<&str, &str> = snapshot.keys.iter().map(|key| (key.id.as_str(), key.name.as_str())).collect();
     let render = |name: &str, folded: bool, m: &Measures, series: &[f64]| {
         let label = if dim == Dim::Key && !folded {
-            match key_names.get(name) {
-                Some(key) => (*key).to_owned(),
-                None if name.is_empty() => "控制台".to_owned(),
-                None => format!("已删除密钥 {}", &name[..name.len().min(8)]),
-            }
+            key_label(snapshot, name).unwrap_or_else(|| format!("已删除密钥 {}", &name[..name.len().min(8)]))
         } else {
             name.to_owned()
         };
@@ -938,7 +942,6 @@ pub(crate) async fn insights_cube(pool: &PgPool, filters: &Filters, snapshot: &S
     };
     let rows = encode_rows(&groups, &grid);
     let previous_rows = previous_grid.as_ref().map(|grid| encode_rows(&previous, grid)).unwrap_or_default();
-    let key_names: HashMap<&str, &str> = snapshot.keys.iter().map(|key| (key.id.as_str(), key.name.as_str())).collect();
     let [keys, call_points, models, providers, credentials] = dictionaries;
     Ok(json!({
         "window": {
@@ -953,9 +956,8 @@ pub(crate) async fn insights_cube(pool: &PgPool, filters: &Filters, snapshot: &S
         "compare_window": compare.map(|(from, to, _)| json!({"from": from * 1000, "to": to * 1000 - 1})),
         "bucket_starts": grid.starts.iter().map(|start| start * 1000).collect::<Vec<_>>(),
         "dims": {
-            "keys": keys.iter().map(|id| match key_names.get(id.as_str()) {
+            "keys": keys.iter().map(|id| match key_label(snapshot, id) {
                 Some(name) => json!({"id": id, "alias": name, "is_client_key": true}),
-                None if id.is_empty() => json!({"id": id, "alias": "控制台", "is_client_key": false}),
                 None => json!({"id": id, "is_client_key": true}),
             }).collect::<Vec<_>>(),
             "call_points": call_points,
@@ -1163,7 +1165,6 @@ fn usage_event(data: &Value, snapshot: &Snapshot) -> Value {
     let usage = &data["usage"];
     let request_id = text("request_id");
     let key_id = text("key_id");
-    let key = snapshot.keys.iter().find(|key| key.id == key_id);
     let channel_id = text("channel_id");
     let upstream_key = data["upstream_key_id"].as_str().unwrap_or(channel_id);
     let model = data["upstream_model"].as_str().filter(|m| !m.is_empty()).unwrap_or(text("model"));
@@ -1183,8 +1184,8 @@ fn usage_event(data: &Value, snapshot: &Snapshot) -> Value {
         "auth_type": "api_key",
         "auth_index": upstream_key,
         "api_group_key": key_id,
-        "api_group_label": key.map(|key| key.name.as_str()),
-        "api_key_alias": key.map(|key| key.name.as_str()),
+        "api_group_label": key_label(snapshot, key_id),
+        "api_key_alias": key_label(snapshot, key_id),
         "source": data["origin"].as_str().unwrap_or("openai"),
         "model": model,
         "model_alias": text("model"),
@@ -1276,10 +1277,8 @@ pub(crate) async fn request_facets(pool: &PgPool, raw: Option<&str>, snapshot: &
                 let value = value?;
                 let mut entry = json!({"value": value, "requests": requests});
                 if name == "api_group_keys" {
-                    if let Some(key) = snapshot.keys.iter().find(|key| key.id == value) {
-                        entry["alias"] = json!(key.name);
-                    } else if value.is_empty() {
-                        entry["alias"] = json!("控制台");
+                    if let Some(label) = key_label(snapshot, &value) {
+                        entry["alias"] = json!(label);
                     }
                 }
                 Some(entry)
@@ -1312,12 +1311,7 @@ fn trend_dimension(group_by: &str) -> Result<&'static str> {
 
 fn group_name(group_by: &str, id: &str, snapshot: &Snapshot) -> Value {
     let label = match group_by {
-        "key" => snapshot
-            .keys
-            .iter()
-            .find(|key| key.id == id)
-            .map(|key| key.name.clone())
-            .unwrap_or_else(|| if id.is_empty() { "控制台".into() } else { format!("已删除密钥 {}", &id[..id.len().min(8)]) }),
+        "key" => key_label(snapshot, id).unwrap_or_else(|| format!("已删除密钥 {}", &id[..id.len().min(8)])),
         "provider" => snapshot
             .channels
             .iter()
