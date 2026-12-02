@@ -36,6 +36,10 @@ impl Store {
         Ok(Self { pool })
     }
 
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub(crate) async fn admin_credential(&self) -> Result<Option<(String, i64, bool)>> {
         Ok(sqlx::query_as("SELECT password_hash, revision, must_change_password FROM admin_credentials WHERE singleton")
             .fetch_optional(&self.pool).await?)

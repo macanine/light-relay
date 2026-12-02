@@ -17,6 +17,12 @@ import type {
   TimeseriesResponse,
 } from '../types/relay';
 import type { InstalledFont } from '../types/fonts';
+import type { ExchangeRates } from '../types/currencyDisplay';
+import type { DashboardResponse, DashboardTailResponse, WindowCredentialTraffic, WindowProviderTraffic, DashboardWindow } from '../types/dashboard';
+import type { DashboardModelsResponse } from '../types/dashboardModels';
+import type { DashboardTokenHeatmap } from '../types/tokenHeatmap';
+import type { InsightsCubeResponse, InsightsRhythmResponse } from '../types/insights';
+import { getTimeZone } from '../utils/time';
 
 /** Every admin endpoint lives under this prefix on the gateway's own origin. */
 export const ADMIN_PATH = '/admin/v1';
@@ -139,12 +145,6 @@ function readStoredPreferences(): Record<string, unknown> {
   }
 }
 
-export interface ExchangeRates {
-  base: string;
-  rates: Record<string, number>;
-  updated_at?: string | null;
-}
-
 /** Filters shared by the request log, its summary and the statistics endpoints. */
 export interface LogFilters {
   model?: string;
@@ -167,6 +167,22 @@ export interface TimeseriesFilters extends LogFilters {
 }
 
 type Filters = Record<string, string | number | boolean | undefined | null>;
+
+/** An analytics query string with the console's time zone, which places calendar windows. */
+function analyticsPath(path: string, query: string): string {
+  const params = new URLSearchParams(query.startsWith('?') ? query.slice(1) : query);
+  if (!params.has('tz')) params.set('tz', getTimeZone());
+  return `${path}?${params.toString()}`;
+}
+
+export interface DashboardChannelsResponse {
+  window: DashboardWindow;
+  bucket_ms: number;
+  bucket_starts: number[];
+  providers: WindowProviderTraffic[];
+  credentials?: WindowCredentialTraffic[];
+  partial_errors: string[];
+}
 
 export const api = {
   // ── Session ────────────────────────────────────────────────────────────────
@@ -197,8 +213,9 @@ export const api = {
   async getFonts(): Promise<InstalledFont[]> {
     return [];
   },
+  /** Light Relay records spend in USD only, so no other display currency has a rate. */
   async getExchangeRates(): Promise<ExchangeRates> {
-    return { base: 'USD', rates: { USD: 1 }, updated_at: null };
+    return { base_currency: 'USD', source: 'frankfurter_v2', refresh_interval_hours: 0, rates: [], updated_at_ms: 0, attempted_at_ms: 0, next_refresh_at_ms: 0, last_error: '' };
   },
 
   // ── Channels ───────────────────────────────────────────────────────────────
@@ -260,6 +277,30 @@ export const api = {
   getDaily: (filters: { days?: number; tz_offset?: number; key_id?: string } = {}) =>
     request<DailyUsage>(withQuery('/stats/daily', filters)),
   getAudit: (filters: Filters = {}) => request<AuditEntry[]>(withQuery('/audit', filters)),
+
+  // ── Analytics ──────────────────────────────────────────────────────────────
+  getDashboard: (query: string) => request<DashboardResponse>(analyticsPath('/analytics/dashboard', query)),
+  /**
+   * The live poll. The gateway answers the whole window cheaply, so the tail is the full series
+   * marked as replacing everything from its first bucket on.
+   */
+  async getDashboardTail(query: string): Promise<DashboardTailResponse> {
+    const full = await request<DashboardResponse>(analyticsPath('/analytics/dashboard', query));
+    const first = full.requests.series[0]?.t ?? full.window.from;
+    const { coverage: _coverage, ...rest } = full;
+    return {
+      ...rest,
+      live: { as_of_ms: full.window.to, bucket_ms: full.window.bucket_ms, series_start_ms: first, tail_from_ms: first },
+    };
+  },
+  getDashboardModels: (query: string) => request<DashboardModelsResponse>(analyticsPath('/analytics/dashboard/models', query)),
+  getDashboardChannels: (query: string) => request<DashboardChannelsResponse>(analyticsPath('/analytics/dashboard/channels', query)),
+  getTokenHeatmap: (timezone: string, keyId?: string) =>
+    request<DashboardTokenHeatmap>(analyticsPath('/analytics/heatmap', withQuery('', { tz: timezone, key_id: keyId }).slice(1))),
+  getInsightsCube: (query: string, signal?: AbortSignal) =>
+    request<InsightsCubeResponse>(analyticsPath('/analytics/cube', query), { signal }),
+  getInsightsRhythm: (query: string, signal?: AbortSignal) =>
+    request<InsightsRhythmResponse>(analyticsPath('/analytics/rhythm', query), { signal }),
 
   // ── Export ─────────────────────────────────────────────────────────────────
   exportConfigUrl: () => `${ADMIN_PATH}/config/export`,

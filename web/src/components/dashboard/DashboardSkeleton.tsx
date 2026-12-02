@@ -10,7 +10,6 @@ import {
 } from '../../types/dashboardLayout';
 import { LoadingRegion, PageHeadPlaceholder, Placeholder } from '../common/Placeholder';
 import { Panel } from '../common/Panel';
-import { RoutingPanelPlaceholder } from './routing/RoutingMapSkeleton';
 import './dashboardGrid.css';
 
 const SPARKLINE_PATHS: Record<DashboardWidgetId, { line: string; area: string }> = {
@@ -38,11 +37,9 @@ const SPARKLINE_PATHS: Record<DashboardWidgetId, { line: string; area: string }>
     line: 'M 0 38 C 30 34, 52 29, 78 32 C 102 35, 122 14, 144 11 C 166 8, 182 36, 208 37 C 224 38, 232 34, 240 35',
     area: 'M 0 38 C 30 34, 52 29, 78 32 C 102 35, 122 14, 144 11 C 166 8, 182 36, 208 37 C 224 38, 232 34, 240 35 L 240 46 L 0 46 Z',
   },
-  routing: { line: '', area: '' },
   model_trend: { line: '', area: '' },
   model_usage: { line: '', area: '' },
   token_activity: { line: '', area: '' },
-  credential_quota: { line: '', area: '' },
   providers: { line: '', area: '' },
 };
 
@@ -376,9 +373,6 @@ export function DashboardTilesPlaceholder({ layout }: { layout: DashboardLayout 
           widget = <DashboardKpiTilePlaceholder id={item.id} index={index} />;
         } else {
           switch (item.id) {
-            case 'routing':
-              widget = <RoutingPanelPlaceholder row={index} />;
-              break;
             case 'model_trend':
               widget = <ModelTrendPlaceholder index={index} />;
               break;
@@ -387,9 +381,6 @@ export function DashboardTilesPlaceholder({ layout }: { layout: DashboardLayout 
               break;
             case 'token_activity':
               widget = <HeatmapPlaceholder index={index} />;
-              break;
-            case 'credential_quota':
-              widget = <CredentialQuotaPlaceholder index={index} />;
               break;
             case 'providers':
               widget = <ProvidersPlaceholder index={index} />;

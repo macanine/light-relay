@@ -54,11 +54,9 @@ export type DashboardWidgetId =
   | 'tpm'
   | 'cache_rate'
   | 'cost'
-  | 'routing'
   | 'model_trend'
   | 'model_usage'
   | 'token_activity'
-  | 'credential_quota'
   | 'providers';
 
 export interface DashboardWidgetSpec {
@@ -92,10 +90,8 @@ export const DASHBOARD_WIDGETS: readonly DashboardWidgetSpec[] = Object.freeze([
   { id: 'cost', labelKey: 'dash.total_cost', defaultSpan: 1, defaultRows: 7, spans: ANY_SPAN, isMetric: true },
   { id: 'model_trend', labelKey: 'dash.models.trend_title', defaultSpan: 2, defaultRows: 9, spans: HALF_OR_WIDER },
   { id: 'model_usage', labelKey: 'dash.models.usage_title', defaultSpan: 2, defaultRows: 9, spans: HALF_OR_WIDER },
-  { id: 'routing', labelKey: 'routing.title', defaultSpan: 4, defaultRows: 8, spans: HALF_OR_WIDER },
   { id: 'token_activity', labelKey: 'dash.heatmap.title', defaultSpan: 2, defaultRows: 6, spans: HALF_OR_WIDER },
-  { id: 'credential_quota', labelKey: 'dash.quota.title', defaultSpan: 2, defaultRows: 6, spans: HALF_OR_WIDER },
-  { id: 'providers', labelKey: 'dash.providers', defaultSpan: 4, defaultRows: 3, spans: HALF_OR_WIDER },
+  { id: 'providers', labelKey: 'dash.providers', defaultSpan: 2, defaultRows: 6, spans: HALF_OR_WIDER },
 ] satisfies DashboardWidgetSpec[]);
 
 const SPEC_BY_ID: ReadonlyMap<string, DashboardWidgetSpec> = new Map(DASHBOARD_WIDGETS.map((spec) => [spec.id, spec]));

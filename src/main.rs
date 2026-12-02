@@ -1,5 +1,6 @@
 mod admin;
 mod alerts;
+mod analytics;
 mod anthropic;
 mod crypto;
 mod limits;

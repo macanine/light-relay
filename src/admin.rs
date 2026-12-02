@@ -27,7 +27,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    now, provider,
+    analytics, now, provider,
     proxy::{model_probe_detail, resolve_probe_model, ModelProbeSample, ProbeSource},
     types::{
         request_cost, AccessKey, Api, Channel, ModelPrice, ModelRoute, Provider, RouteEvent, Settings,
@@ -84,6 +84,12 @@ pub(crate) fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/stats", get(stats))
         .route("/stats/timeseries", get(stats_timeseries))
         .route("/stats/daily", get(stats_daily))
+        .route("/analytics/dashboard", get(analytics_dashboard))
+        .route("/analytics/dashboard/models", get(analytics_dashboard_models))
+        .route("/analytics/dashboard/channels", get(analytics_dashboard_channels))
+        .route("/analytics/heatmap", get(analytics_heatmap))
+        .route("/analytics/cube", get(analytics_cube))
+        .route("/analytics/rhythm", get(analytics_rhythm))
         .route("/settings/alert-test", post(alert_test))
         .route("/routing/events", get(routing_events))
         .route("/routing/history", get(routing_history))
@@ -2045,6 +2051,76 @@ async fn stats_daily(
         .map(|(day, requests, tokens, cost)| json!({"day": day * 86400 - tz_offset, "requests": requests, "tokens": tokens, "cost_usd": cost}))
         .collect();
     Ok(Json(json!({ "since": since, "days": days, "data": data })))
+}
+
+fn analytics_result(result: std::result::Result<Value, analytics::Fault>) -> Result {
+    match result {
+        Ok(value) => Ok(Json(value)),
+        Err(analytics::Fault::Bad(message)) => Err(bad(message)),
+        Err(analytics::Fault::Failed(error)) => Err(failed(error)),
+    }
+}
+
+async fn analytics_dashboard(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    analytics_result(analytics::dashboard(app.store.pool(), &filters, now()).await)
+}
+
+async fn analytics_dashboard_models(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    analytics_result(analytics::dashboard_models(app.store.pool(), &filters, &snapshot, now()).await)
+}
+
+async fn analytics_dashboard_channels(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    analytics_result(analytics::dashboard_channels(app.store.pool(), &filters, now()).await)
+}
+
+async fn analytics_heatmap(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    analytics_result(analytics::token_heatmap(app.store.pool(), &filters, now()).await)
+}
+
+async fn analytics_cube(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    analytics_result(analytics::insights_cube(app.store.pool(), &filters, &snapshot, now()).await)
+}
+
+async fn analytics_rhythm(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    analytics_result(analytics::insights_rhythm(app.store.pool(), &filters, now()).await)
 }
 
 async fn routing_history(
