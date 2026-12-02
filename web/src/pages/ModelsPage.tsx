@@ -146,7 +146,7 @@ export const ModelsPage: React.FC = () => {
         ]}
       />
       <Toolbar variant="ruled">
-        <SearchInput label="搜索公开模型、上游模型或渠道" value={search} onChange={setSearch} />
+        <SearchInput className="max-w-md" label="搜索公开模型、上游模型或渠道" value={search} onChange={setSearch} />
       </Toolbar>
       {routes.data && groups.length === 0 ? (
         <EmptyState title={all.length ? '没有符合条件的路由' : '还没有模型路由'} description={all.length ? undefined : '把客户端请求的模型名映射到渠道的上游模型。'} />

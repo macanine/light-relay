@@ -200,7 +200,7 @@ export const ApiKeysPage: React.FC = () => {
           </MetaLine>
         )}
       >
-        <SearchInput label="按名称搜索" value={search} onChange={setSearch} />
+        <SearchInput className="max-w-md" label="按名称搜索" value={search} onChange={setSearch} />
       </Toolbar>
       <Table<Row>
         rowKey={(row) => row.key.id}

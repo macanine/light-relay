@@ -250,7 +250,7 @@ export const ChannelsPage: React.FC = () => {
           </MetaLine>
         )}
       >
-        <SearchInput label="搜索名称、接入点或模型" value={search} onChange={setSearch} />
+        <SearchInput className="max-w-md" label="搜索名称、接入点或模型" value={search} onChange={setSearch} />
       </Toolbar>
       <Table<Row>
         rowKey={(row) => row.channel.id}
