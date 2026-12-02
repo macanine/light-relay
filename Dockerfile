@@ -1,6 +1,6 @@
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS frontend
 WORKDIR /src
-COPY web/package.json web/package-lock.json web/.npmrc web/
+COPY web/package.json web/package-lock.json web/
 RUN npm --prefix web ci
 COPY web/ web/
 RUN npm --prefix web run build:embedded

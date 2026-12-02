@@ -1,6 +1,8 @@
 import type { McpClientLike } from '@openuidev/react-lang';
 import type { CapabilityReceipt } from '../types';
-import { DATA_ROWS_TOOL } from './prompt';
+
+/** The query a rendered answer reads an earlier result's rows through. */
+export const DATA_ROWS_TOOL = 'data_rows';
 
 /** What a rendered interface's Query and Mutation calls need from the page that shows it. */
 export interface OpenUIToolHost {
