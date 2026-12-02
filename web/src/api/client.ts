@@ -27,6 +27,8 @@ import { getTimeZone } from '../utils/time';
 import { rememberRequestKeys, requestKeyForId } from '../components/usage/requestIds';
 import type { RequestFailureCode, UsageEventDetailSection, UsageEventRelatedError, UsageIngestRefresh } from '../types/usageEvents';
 import type { IdentityDirectoryResponse } from '../types/identityDirectory';
+import type { GatewayModelItem } from '../types/gatewayModels';
+import type { ClientAPIKeyItem } from '../types/providers';
 import { AUDIT_PAGE_SIZE, AUDIT_RANGES, categoryOf, type AuditBucket, type AuditEvent, type AuditFilters, type AuditPage } from '../types/audit';
 import { auditEventOf } from '../types/relayAudit';
 import type { UsageEventPage, UsageFacetsResponse, UsageEvent } from '../types/usageEvents';
@@ -411,6 +413,20 @@ export const api = {
   customIconURL: (_id: string, _revision?: number) => '',
   async getCustomIcons(): Promise<never[]> {
     return [];
+  },
+
+  // ── Playground ─────────────────────────────────────────────────────────────
+  /**
+   * The playground speaks as the signed-in admin rather than as a client key, so its one "key" is
+   * the console session, which may call every public model.
+   */
+  async getClientAPIKeys(): Promise<{ keys: ClientAPIKeyItem[] }> {
+    return { keys: [{ index: 0, key: 'console', fingerprint: 'console', length: 0, alias: '管理员会话', alias_version: 0, usage_fingerprint: 'console' }] };
+  },
+  async getGatewayModels(_fingerprint: string, signal?: AbortSignal): Promise<{ models: GatewayModelItem[] }> {
+    const routes = await request<ModelRoute[]>('/models', { signal });
+    const names = [...new Set(routes.filter((route) => route.enabled && route.model !== '*').map((route) => route.model))].sort();
+    return { models: names.map((id) => ({ id, vision: 'unknown' })) };
   },
 
   // ── Audit trail ────────────────────────────────────────────────────────────

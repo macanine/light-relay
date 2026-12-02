@@ -11,10 +11,16 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@ag-ui/core": "^1.0.0",
+    "@assistant-ui/react": "^0.15.25",
     "@base-ui/react": "^1.9.0",
     "@dnd-kit/core": "6.3.1",
     "@dnd-kit/sortable": "10.0.0",
     "@number-flow/react": "0.6.2",
+    "@openuidev/assistant-ui": "^0.2.0",
+    "@openuidev/react-headless": "^0.18.1",
+    "@openuidev/react-lang": "^1.0.1",
+    "@openuidev/react-ui": "^0.18.1",
     "@tanstack/react-query": "^5.66.0",
     "@tanstack/react-virtual": "^3.14.26",
     "class-variance-authority": "^0.7.1",
@@ -26,9 +32,13 @@
     "react": "^19.3.1",
     "react-colorful": "^5.8.1",
     "react-dom": "^19.3.1",
+    "react-is": "^19.3.1",
+    "react-markdown": "^10.1.0",
     "react-router-dom": "^7.18.4",
     "recharts": "^3.10.1",
-    "tailwind-merge": "^3.7.0"
+    "remark-gfm": "^4.0.1",
+    "tailwind-merge": "^3.7.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@lobehub/icons-static-svg": "1.95.1",

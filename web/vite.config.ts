@@ -22,7 +22,11 @@ export default defineConfig({
   ],
   base: '/',
   resolve: {
-    alias: [{ find: '@', replacement: path.resolve(__dirname, './src') }],
+    alias: [
+      { find: '@', replacement: path.resolve(__dirname, './src') },
+      // The openui renderer mounts its own inspector overlay in development; it draws nothing here.
+      { find: '@openuidev/devtools', replacement: path.resolve(__dirname, './src/agent/openui/inspectorOff.tsx') },
+    ],
   },
   server: {
     port: 3000,
