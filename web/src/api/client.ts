@@ -21,10 +21,11 @@ import type { ExchangeRates } from '../types/currencyDisplay';
 import type { DashboardResponse, DashboardTailResponse, WindowCredentialTraffic, WindowProviderTraffic, DashboardWindow } from '../types/dashboard';
 import type { DashboardModelsResponse } from '../types/dashboardModels';
 import type { DashboardTokenHeatmap } from '../types/tokenHeatmap';
+import type { TrendsQuotaResponse, TrendsTelemetryResponse, TrendsUsageResponse } from '../types/trends';
 import type { InsightsClientsResponse, InsightsCubeResponse, InsightsRhythmResponse } from '../types/insights';
 import { getTimeZone } from '../utils/time';
 import { rememberRequestKeys, requestKeyForId } from '../components/usage/requestIds';
-import type { RequestFailureCode, UsageIngestRefresh } from '../types/usageEvents';
+import type { RequestFailureCode, UsageEventDetailSection, UsageEventRelatedError, UsageIngestRefresh } from '../types/usageEvents';
 import type { IdentityDirectoryResponse } from '../types/identityDirectory';
 import type { UsageEventPage, UsageFacetsResponse, UsageEvent } from '../types/usageEvents';
 
@@ -323,6 +324,18 @@ export const api = {
     const cube = await request<InsightsCubeResponse>(analyticsPath('/analytics/cube', query));
     return { window: cube.window, coverage: { total_requests: 0, retained_requests: 0 }, clients: [] };
   },
+  getTrendsUsage: (query: string, signal?: AbortSignal) =>
+    request<TrendsUsageResponse>(analyticsPath('/analytics/trends/usage', query), { signal }),
+  getTrendsTelemetry: (query: string, signal?: AbortSignal) =>
+    request<TrendsTelemetryResponse>(analyticsPath('/analytics/trends/telemetry', query), { signal }),
+  /** Upstream API keys report no quota windows, so the quota read is always empty. */
+  async getTrendsQuota(_query: string, _signal?: AbortSignal): Promise<TrendsQuotaResponse> {
+    return {
+      as_of_ms: Date.now(),
+      summary: { active_credentials: 0, observable_windows: 0, healthy_windows: 0, limit_reached_windows: 0, projected_exhaust_windows: 0, underutilized_windows: 0 },
+      items: [],
+    };
+  },
   getInsightsRhythm: (query: string, signal?: AbortSignal) =>
     request<InsightsRhythmResponse>(analyticsPath('/analytics/rhythm', query), { signal }),
 
@@ -338,7 +351,11 @@ export const api = {
     const detail = await request<RequestDetail>(`/analytics/requests/${encodeURIComponent(key)}`);
     const error = detail.record.error;
     const body = error === null || error === undefined ? '' : typeof error === 'string' ? error : JSON.stringify(error, null, 2);
-    return { event: { ...detail.event, fail_body: body, fail_code: undefined as RequestFailureCode | undefined } };
+    return {
+      event: { ...detail.event, fail_body: body, fail_code: undefined as RequestFailureCode | undefined },
+      related_errors: [] as UsageEventRelatedError[],
+      partial_errors: [] as UsageEventDetailSection[],
+    };
   },
   getUsageFacets: (query: string, signal?: AbortSignal) =>
     request<UsageFacetsResponse>(analyticsPath('/analytics/requests/facets', query), { signal }),

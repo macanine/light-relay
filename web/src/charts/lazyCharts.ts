@@ -5,6 +5,7 @@ import type { InsightsTrendChartProps } from '../pages/insights/charts/InsightsT
 import type { InsightsFlowChartProps } from '../pages/insights/charts/InsightsFlowChart';
 import type { InsightsCompositionChartProps } from '../pages/insights/charts/InsightsCompositionChart';
 import type { InsightsHourChartProps } from '../pages/insights/charts/InsightsHourChart';
+import type { PerformanceChartProps } from '../pages/trends/charts/PerformanceChart';
 
 /**
  * Shared preloadable loaders for lazy chart modules across Dashboard, Insights and Trends.
@@ -45,3 +46,6 @@ export const LazyInsightsHourChart = lazyRoute<InsightsHourChartProps>(loadInsig
 export function preloadInsightsCharts(): Promise<unknown> {
   return Promise.all([loadInsightsTrendChart(), loadInsightsFlowChart(), loadInsightsCompositionChart(), loadInsightsHourChart()]);
 }
+
+export const loadPerformanceChart = createRouteLoader(() => import('../pages/trends/charts/PerformanceChart'));
+export const LazyPerformanceChart = lazyRoute<PerformanceChartProps>(loadPerformanceChart);

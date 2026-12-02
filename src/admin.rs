@@ -91,6 +91,8 @@ pub(crate) fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/analytics/cube", get(analytics_cube))
         .route("/analytics/rhythm", get(analytics_rhythm))
         .route("/analytics/requests", get(analytics_requests))
+        .route("/analytics/trends/usage", get(analytics_trends_usage))
+        .route("/analytics/trends/telemetry", get(analytics_trends_telemetry))
         .route("/analytics/requests/facets", get(analytics_request_facets))
         .route("/analytics/requests/{id}", get(analytics_request))
         .route("/settings/alert-test", post(alert_test))
@@ -2135,6 +2137,28 @@ async fn analytics_requests(
     authorize(&app, &admin, &headers, false).await?;
     let snapshot = app.snapshot.load();
     analytics_result(analytics::requests(app.store.pool(), raw.as_deref(), &snapshot, now()).await)
+}
+
+async fn analytics_trends_usage(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    analytics_result(analytics::trends_usage(app.store.pool(), raw.as_deref(), &snapshot, now()).await)
+}
+
+async fn analytics_trends_telemetry(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load();
+    analytics_result(analytics::trends_telemetry(app.store.pool(), raw.as_deref(), &snapshot, now()).await)
 }
 
 async fn analytics_request_facets(

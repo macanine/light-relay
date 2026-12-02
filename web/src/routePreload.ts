@@ -59,3 +59,8 @@ export function preloadBootChunks(pathname = currentConsolePathname()): void {
   void loadAppLayout().catch(() => undefined);
   void consoleRouteRegistry.preloadChunk(pathname);
 }
+
+/** Retry policy shared by the trends page's reads. */
+export function retryTrendsQuery(count: number): boolean {
+  return count < 2;
+}

@@ -1297,6 +1297,557 @@ pub(crate) async fn request_facets(pool: &PgPool, raw: Option<&str>, snapshot: &
     }))
 }
 
+
+/// The log column a trends grouping reads, and how its ids are named.
+fn trend_dimension(group_by: &str) -> Result<&'static str> {
+    Ok(match group_by {
+        "model" => "coalesce(data->>'upstream_model', data->>'model', '')",
+        "call_point" => "coalesce(data->>'model', '')",
+        "key" => "coalesce(data->>'key_id', '')",
+        "provider" => "coalesce(data->>'channel_id', '')",
+        "credential" => "coalesce(data->>'upstream_key_id', data->>'channel_id', '')",
+        _ => return Err(Fault::Bad("分组方式无效")),
+    })
+}
+
+fn group_name(group_by: &str, id: &str, snapshot: &Snapshot) -> Value {
+    let label = match group_by {
+        "key" => snapshot
+            .keys
+            .iter()
+            .find(|key| key.id == id)
+            .map(|key| key.name.clone())
+            .unwrap_or_else(|| if id.is_empty() { "控制台".into() } else { format!("已删除密钥 {}", &id[..id.len().min(8)]) }),
+        "provider" => snapshot
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .map(|channel| channel.name.clone())
+            .unwrap_or_else(|| if id.is_empty() { "未路由".into() } else { format!("已删除渠道 {}", &id[..id.len().min(8)]) }),
+        "credential" => snapshot
+            .channels
+            .iter()
+            .find_map(|channel| {
+                if channel.id == id {
+                    return Some(format!("{}（主密钥）", channel.name));
+                }
+                channel
+                    .upstream_keys
+                    .iter()
+                    .find(|key| key.id == id)
+                    .map(|key| format!("{}（{}）", channel.name, if key.name.is_empty() { &key.id } else { &key.name }))
+            })
+            .unwrap_or_else(|| if id.is_empty() { "未路由".into() } else { id.to_owned() }),
+        _ => if id.is_empty() { "未记录".into() } else { id.to_owned() },
+    };
+    let mut name = json!({"id": id, "label": label});
+    if group_by == "key" {
+        if let Some(key) = snapshot.keys.iter().find(|key| key.id == id) {
+            name["alias"] = json!(key.name);
+        }
+    }
+    if id.is_empty() {
+        name["filter_disabled"] = json!(true);
+    }
+    name
+}
+
+fn insights_window_json(window: &Window, grid: &Grid) -> Value {
+    json!({
+        "preset": window.preset.clone().unwrap_or_else(|| "custom".into()),
+        "from": window.from * 1000,
+        "to": window.to * 1000 - 1,
+        "open_end": window.open_end,
+        "bucket": grid.bucket.name(),
+        "timezone": window.tz,
+        "widened": false,
+    })
+}
+
+#[derive(Default, Clone)]
+struct TrendCell {
+    requests: f64,
+    failures: f64,
+    input: f64,
+    output: f64,
+    reasoning: f64,
+    cached: f64,
+    cache_write: f64,
+    total: f64,
+    cost: f64,
+    priced: f64,
+}
+
+impl TrendCell {
+    fn net(&self) -> f64 {
+        (self.input - self.cached - self.cache_write).max(0.0) + self.output
+    }
+
+    fn add(&mut self, other: &TrendCell) {
+        self.requests += other.requests;
+        self.failures += other.failures;
+        self.input += other.input;
+        self.output += other.output;
+        self.reasoning += other.reasoning;
+        self.cached += other.cached;
+        self.cache_write += other.cache_write;
+        self.total += other.total;
+        self.cost += other.cost;
+        self.priced += other.priced;
+    }
+
+    fn measures(&self) -> Value {
+        json!({
+            "requests": self.requests,
+            "net_tokens": self.net(),
+            "total_tokens": self.total,
+            "cost_nanos": (self.cost * 1e9).round(),
+        })
+    }
+}
+
+/// Per-bucket, per-group usage rows from the request logs inside `[from, to)`.
+async fn trend_cells(
+    pool: &PgPool,
+    list: &ListQuery,
+    window: &Window,
+    grid: &Grid,
+    dimension: &str,
+) -> Result<Vec<(i64, String, TrendCell)>> {
+    let mut query = QueryBuilder::new("WITH src AS (SELECT at AS ts, data FROM request_logs");
+    push_list_filters(&mut query, list, window)?;
+    query.push(") SELECT ");
+    grid.push_expr(&mut query);
+    query.push(" AS t, ").push(dimension.replace("data->", "src.data->")).push(
+        " AS g, count(*)::float8, count(*) FILTER (WHERE data->>'outcome' <> 'success')::float8,
+           coalesce(sum((data->'usage'->>'input_tokens')::float8), 0), coalesce(sum((data->'usage'->>'output_tokens')::float8), 0),
+           coalesce(sum((data->'usage'->>'reasoning_tokens')::float8), 0), coalesce(sum((data->'usage'->>'cached_tokens')::float8), 0),
+           coalesce(sum((data->'usage'->>'cache_write_tokens')::float8), 0), coalesce(sum((data->'usage'->>'total_tokens')::float8), 0),
+           coalesce(sum((data->>'cost_usd')::float8), 0), count(data->>'cost_usd')::float8
+         FROM src GROUP BY 1, 2",
+    );
+    let rows = query.build().fetch_all(pool).await?;
+    let mut cells = Vec::with_capacity(rows.len());
+    for row in rows {
+        let get = |i: usize| row.try_get::<Option<f64>, _>(i).map(|v| v.unwrap_or(0.0));
+        cells.push((
+            row.try_get::<i64, _>(0)?,
+            row.try_get::<Option<String>, _>(1)?.unwrap_or_default(),
+            TrendCell {
+                requests: get(2)?,
+                failures: get(3)?,
+                input: get(4)?,
+                output: get(5)?,
+                reasoning: get(6)?,
+                cached: get(7)?,
+                cache_write: get(8)?,
+                total: get(9)?,
+                cost: get(10)?,
+                priced: get(11)?,
+            },
+        ));
+    }
+    Ok(cells)
+}
+
+/// The trends page's usage read: cumulative net tokens against the previous period, each group's
+/// share per bucket, and the groups that moved most.
+pub(crate) async fn trends_usage(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+    let list = ListQuery::parse(raw);
+    let filters = list.filters();
+    let window = resolve_window(pool, &filters, "7d", now).await?;
+    let group_by = list.one("group_by").unwrap_or("model").to_owned();
+    let dimension = trend_dimension(&group_by)?;
+    let grid = Grid::new(pool, insights_bucket(&filters, window.to - window.from)?, window.from, window.to, &window.tz).await?;
+    let cells = trend_cells(pool, &list, &window, &grid, dimension).await?;
+    let compare = comparison_window(pool, &window, now).await?;
+    let (previous, previous_grid) = match compare {
+        Some((from, to, _)) => {
+            let previous_window = Window { from, to, ..window.clone() };
+            let grid = Grid::new(pool, grid.bucket, from, to, &window.tz).await?;
+            (trend_cells(pool, &list, &previous_window, &grid, dimension).await?, Some(grid))
+        }
+        None => (Vec::new(), None),
+    };
+    let index = grid.index();
+    let mut totals = TrendCell::default();
+    let mut per_bucket = vec![TrendCell::default(); grid.starts.len()];
+    let mut per_group: BTreeMap<String, (TrendCell, Vec<TrendCell>)> = BTreeMap::new();
+    for (t, group, cell) in &cells {
+        totals.add(cell);
+        let Some(&i) = index.get(t) else { continue };
+        per_bucket[i].add(cell);
+        let entry = per_group.entry(group.clone()).or_insert_with(|| (TrendCell::default(), vec![TrendCell::default(); grid.starts.len()]));
+        entry.0.add(cell);
+        entry.1[i].add(cell);
+    }
+    let mut previous_total = TrendCell::default();
+    let mut previous_buckets = vec![TrendCell::default(); previous_grid.as_ref().map_or(0, |g| g.starts.len())];
+    let mut previous_groups: HashMap<String, TrendCell> = HashMap::new();
+    if let Some(previous_grid) = &previous_grid {
+        let previous_index = previous_grid.index();
+        for (t, group, cell) in &previous {
+            previous_total.add(cell);
+            if let Some(&i) = previous_index.get(t) {
+                previous_buckets[i].add(cell);
+            }
+            previous_groups.entry(group.clone()).or_default().add(cell);
+        }
+    }
+    let mut cumulative = TrendCell::default();
+    let mut previous_cumulative = TrendCell::default();
+    let buckets: Vec<Value> = grid
+        .starts
+        .iter()
+        .zip(&per_bucket)
+        .enumerate()
+        .map(|(i, (start, cell))| {
+            cumulative.add(cell);
+            let mut bucket = cell.measures();
+            bucket["start_ms"] = json!(start * 1000);
+            bucket["cum_net_tokens"] = json!(cumulative.net());
+            bucket["cum_total_tokens"] = json!(cumulative.total);
+            bucket["cum_requests"] = json!(cumulative.requests);
+            bucket["cum_cost_nanos"] = json!((cumulative.cost * 1e9).round());
+            bucket["prompt_tokens"] = json!(cell.input);
+            bucket["completion_tokens"] = json!(cell.output);
+            bucket["reasoning_tokens"] = json!(cell.reasoning);
+            bucket["cache_read_tokens"] = json!(cell.cached);
+            if cell.input > 0.0 {
+                bucket["cache_rate"] = json!((cell.cached / cell.input * 100.0).min(99.9));
+            }
+            if cell.output > 0.0 {
+                bucket["reasoning_share"] = json!((cell.reasoning / cell.output * 100.0).min(100.0));
+            }
+            if let Some(prev) = previous_buckets.get(i) {
+                previous_cumulative.add(prev);
+                bucket["compare_net_tokens"] = json!(prev.net());
+                bucket["compare_cum_net_tokens"] = json!(previous_cumulative.net());
+                bucket["compare_total_tokens"] = json!(prev.total);
+                bucket["compare_cum_total_tokens"] = json!(previous_cumulative.total);
+                bucket["compare_requests"] = json!(prev.requests);
+                bucket["compare_cum_requests"] = json!(previous_cumulative.requests);
+            }
+            bucket
+        })
+        .collect();
+    let mut ranked: Vec<(String, TrendCell, Vec<TrendCell>)> = per_group.into_iter().map(|(g, (c, b))| (g, c, b)).collect();
+    ranked.sort_by(|a, b| b.1.net().total_cmp(&a.1.net()).then_with(|| a.0.cmp(&b.0)));
+    let series_of = |id: &str, folded: bool, cell: &TrendCell, buckets: &[TrendCell]| {
+        let mut value = if folded { json!({"id": "", "label": "其他"}) } else { group_name(&group_by, id, snapshot) };
+        let measures = cell.measures();
+        for (k, v) in measures.as_object().unwrap() {
+            value[k] = v.clone();
+        }
+        value["folded"] = json!(folded);
+        value["buckets"] = json!(grid
+            .starts
+            .iter()
+            .zip(buckets)
+            .filter(|(_, c)| c.requests > 0.0)
+            .map(|(start, c)| {
+                let mut b = c.measures();
+                b["start_ms"] = json!(start * 1000);
+                b
+            })
+            .collect::<Vec<_>>());
+        value
+    };
+    let mut series: Vec<Value> = ranked.iter().take(RANKED_GROUPS).map(|(id, c, b)| series_of(id, false, c, b)).collect();
+    if ranked.len() > RANKED_GROUPS {
+        let mut rest = TrendCell::default();
+        let mut rest_buckets = vec![TrendCell::default(); grid.starts.len()];
+        for (_, c, b) in &ranked[RANKED_GROUPS..] {
+            rest.add(c);
+            for (i, cell) in b.iter().enumerate() {
+                rest_buckets[i].add(cell);
+            }
+        }
+        series.push(series_of("", true, &rest, &rest_buckets));
+    }
+    // Movers: groups whose net tokens changed most against the previous period, with a Poisson-ish
+    // z score on request counts so a handful of calls does not read as a trend.
+    let mut movers: Vec<Value> = Vec::new();
+    let mut ids: Vec<&String> = ranked.iter().map(|(id, ..)| id).collect();
+    for id in previous_groups.keys() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    for id in ids {
+        let current = ranked.iter().find(|(g, ..)| g == id).map(|(_, c, _)| c.clone()).unwrap_or_default();
+        let before = previous_groups.get(id).cloned().unwrap_or_default();
+        let delta = current.net() - before.net();
+        let z = (current.requests - before.requests) / (current.requests + before.requests).max(1.0).sqrt();
+        let status = if before.requests == 0.0 && current.requests > 0.0 {
+            "new"
+        } else if z.abs() < 1.0 {
+            "quiet"
+        } else if delta > 0.0 {
+            "rising"
+        } else {
+            "falling"
+        };
+        let mut item = group_name(&group_by, id, snapshot);
+        item["net_tokens"] = json!(current.net());
+        item["requests"] = json!(current.requests);
+        item["baseline_net_tokens"] = json!(before.net());
+        item["baseline_requests"] = json!(before.requests);
+        item["delta_net_tokens"] = json!(delta);
+        item["delta_requests"] = json!(current.requests - before.requests);
+        if before.net() > 0.0 {
+            item["delta_percent"] = json!(delta / before.net() * 100.0);
+        }
+        item["z_score"] = json!(z);
+        item["status"] = json!(status);
+        movers.push(item);
+    }
+    let delta_of = |item: &Value| item["delta_net_tokens"].as_f64().unwrap_or(0.0);
+    let mut risers: Vec<Value> = movers.iter().filter(|m| delta_of(m) > 0.0 && m["status"] != "quiet").cloned().collect();
+    let mut fallers: Vec<Value> = movers.iter().filter(|m| delta_of(m) < 0.0 && m["status"] != "quiet").cloned().collect();
+    risers.sort_by(|a, b| delta_of(b).total_cmp(&delta_of(a)));
+    fallers.sort_by(|a, b| delta_of(a).total_cmp(&delta_of(b)));
+    risers.truncate(5);
+    fallers.truncate(5);
+    let groups: Vec<Value> = ranked
+        .iter()
+        .map(|(id, c, _)| {
+            let mut name = group_name(&group_by, id, snapshot);
+            name["requests"] = json!(c.requests);
+            name
+        })
+        .collect();
+    let mut totals_json = totals.measures();
+    for (k, v) in [
+        ("failures", totals.failures),
+        ("prompt_tokens", totals.input),
+        ("completion_tokens", totals.output),
+        ("reasoning_tokens", totals.reasoning),
+        ("cache_read_tokens", totals.cached),
+        ("cache_creation_tokens", totals.cache_write),
+        ("priced_requests", totals.priced),
+        ("costed_requests", totals.priced),
+    ] {
+        totals_json[k] = json!(v);
+    }
+    totals_json["cache_rate"] = json!((totals.input > 0.0).then(|| (totals.cached / totals.input * 100.0).min(99.9)));
+    totals_json["reasoning_share"] = json!((totals.output > 0.0).then(|| totals.reasoning / totals.output * 100.0));
+    let compare_totals = compare.map(|_| {
+        let mut value = previous_total.measures();
+        value["baseline_requests"] = json!(previous_total.requests);
+        value["baseline_net_tokens"] = json!(previous_total.net());
+        value["baseline_total_tokens"] = json!(previous_total.total);
+        value["baseline_cost_nanos"] = json!((previous_total.cost * 1e9).round());
+        value
+    });
+    Ok(json!({
+        "window": insights_window_json(&window, &grid),
+        "compare_window": compare.map(|(from, to, _)| json!({"from": from * 1000, "to": to * 1000 - 1})),
+        "group_by": group_by,
+        "totals": totals_json,
+        "compare_totals": compare_totals,
+        "buckets": buckets,
+        "groups": groups,
+        "series": series,
+        "movers": {"metric": "net_tokens", "risers": risers, "fallers": fallers},
+        "coverage": {"fact_requests": 0, "detail_requests": totals.requests},
+    }))
+}
+
+const TELEMETRY_COLUMNS: &str = "count(*)::float8,
+    count(*) FILTER (WHERE data->>'outcome' = 'success')::float8,
+    count(*) FILTER (WHERE data->>'outcome' <> 'success')::float8,
+    count(*) FILTER (WHERE data->>'outcome' <> 'success' AND (data->>'status')::int = 429)::float8,
+    count(*) FILTER (WHERE data->>'outcome' <> 'success' AND (data->>'status')::int >= 500)::float8,
+    count(*) FILTER (WHERE data->>'outcome' IN ('incomplete', 'cancelled'))::float8,
+    count(*) FILTER (WHERE data->>'outcome' = 'failed' AND coalesce((data->>'status')::int, 0) <> 429
+                     AND coalesce((data->>'status')::int, 0) < 500)::float8,
+    avg(tps), percentile_cont(0.5) WITHIN GROUP (ORDER BY tps), count(tps)::float8,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY ttft), percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft), count(ttft)::float8,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY latency), percentile_cont(0.95) WITHIN GROUP (ORDER BY latency), count(latency)::float8";
+
+fn telemetry_summary(row: &PgRow, first: usize) -> std::result::Result<Value, sqlx::Error> {
+    let get = |i: usize| row.try_get::<Option<f64>, _>(first + i);
+    Ok(json!({
+        "total_requests": get(0)?.unwrap_or(0.0),
+        "success_requests": get(1)?.unwrap_or(0.0),
+        "failed_requests": get(2)?.unwrap_or(0.0),
+        "rate_limited_429": get(3)?.unwrap_or(0.0),
+        "upstream_5xx": get(4)?.unwrap_or(0.0),
+        "stream_truncated": get(5)?.unwrap_or(0.0),
+        "force_cooldown": 0,
+        "other_failures": get(6)?.unwrap_or(0.0),
+        "model_substituted": 0,
+        "tps_mean": get(7)?,
+        "tps_p50": get(8)?,
+        "tps_samples": get(9)?.unwrap_or(0.0),
+        "ttft_p50_ms": get(10)?,
+        "ttft_p95_ms": get(11)?,
+        "ttft_samples": get(12)?.unwrap_or(0.0),
+        "latency_p50_ms": get(13)?,
+        "latency_p95_ms": get(14)?,
+        "latency_samples": get(15)?.unwrap_or(0.0),
+    }))
+}
+
+/// The trends page's telemetry read: streaming speed, latency percentiles and failures, for the
+/// window, per bucket and per group, with a sample of individual requests for the scatter plot.
+pub(crate) async fn trends_telemetry(pool: &PgPool, raw: Option<&str>, snapshot: &Snapshot, now: i64) -> Result<Value> {
+    let list = ListQuery::parse(raw);
+    let filters = list.filters();
+    let window = resolve_window(pool, &filters, "7d", now).await?;
+    let group_by = list.one("group_by").unwrap_or("model").to_owned();
+    let dimension = trend_dimension(&group_by)?;
+    let include_ttft = list.one("tps_mode") == Some("include_ttft");
+    let grid = Grid::new(pool, insights_bucket(&filters, window.to - window.from)?, window.from, window.to, &window.tz).await?;
+    let tps = if include_ttft {
+        "CASE WHEN (data->'usage'->>'output_tokens')::float8 > 0 AND (data->>'elapsed_ms')::float8 > 0
+              THEN (data->'usage'->>'output_tokens')::float8 / ((data->>'elapsed_ms')::float8 / 1000.0) END"
+    } else {
+        "CASE WHEN data->>'ttft_ms' IS NOT NULL AND (data->'usage'->>'output_tokens')::float8 > 0
+                   AND (data->>'elapsed_ms')::float8 > (data->>'ttft_ms')::float8 + 50
+              THEN (data->'usage'->>'output_tokens')::float8 / (((data->>'elapsed_ms')::float8 - (data->>'ttft_ms')::float8) / 1000.0) END"
+    };
+    let mut query = QueryBuilder::new("WITH src AS (SELECT at AS ts, data, ");
+    query.push(tps).push(" AS tps, (data->>'ttft_ms')::float8 AS ttft, (data->>'elapsed_ms')::float8 AS latency, ");
+    query.push(dimension).push(" AS g FROM request_logs");
+    push_list_filters(&mut query, &list, &window)?;
+    query.push(") SELECT grouping(t)::int, grouping(g)::int, t, g, ").push(TELEMETRY_COLUMNS);
+    query.push(" FROM (SELECT *, ");
+    grid.push_expr(&mut query);
+    query.push(" AS t FROM src) AS bucketed GROUP BY GROUPING SETS ((), (t), (g), (t, g))");
+    let rows = query.build().fetch_all(pool).await?;
+    let mut summary = Value::Null;
+    let mut buckets: Vec<Value> = Vec::new();
+    let mut groups: BTreeMap<String, (Value, Vec<Value>)> = BTreeMap::new();
+    for row in &rows {
+        let (gt, gg): (i32, i32) = (row.try_get(0)?, row.try_get(1)?);
+        let t: Option<i64> = row.try_get(2)?;
+        let g: Option<String> = row.try_get(3)?;
+        let mut value = telemetry_summary(row, 4)?;
+        match (gt, gg) {
+            (1, 1) => summary = value,
+            (0, 1) => {
+                value["start_ms"] = json!(t.unwrap_or_default() * 1000);
+                buckets.push(value);
+            }
+            (1, 0) => groups.entry(g.unwrap_or_default()).or_insert_with(|| (Value::Null, Vec::new())).0 = value,
+            _ => {
+                value["start_ms"] = json!(t.unwrap_or_default() * 1000);
+                groups.entry(g.unwrap_or_default()).or_insert_with(|| (Value::Null, Vec::new())).1.push(value);
+            }
+        }
+    }
+    if summary.is_null() {
+        summary = json!({
+            "total_requests": 0, "success_requests": 0, "failed_requests": 0, "rate_limited_429": 0, "upstream_5xx": 0,
+            "stream_truncated": 0, "force_cooldown": 0, "other_failures": 0, "model_substituted": 0,
+            "tps_mean": null, "tps_p50": null, "tps_samples": 0, "ttft_p50_ms": null, "ttft_p95_ms": null, "ttft_samples": 0,
+            "latency_p50_ms": null, "latency_p95_ms": null, "latency_samples": 0,
+        });
+    }
+    buckets.sort_by_key(|b| b["start_ms"].as_i64());
+    let mut ranked: Vec<(String, Value, Vec<Value>)> = groups.into_iter().map(|(g, (s, b))| (g, s, b)).collect();
+    ranked.sort_by(|a, b| b.1["total_requests"].as_f64().unwrap_or(0.0).total_cmp(&a.1["total_requests"].as_f64().unwrap_or(0.0)));
+    let series: Vec<Value> = ranked
+        .iter()
+        .take(RANKED_GROUPS)
+        .map(|(id, summary, b)| {
+            let mut value = group_name(&group_by, id, snapshot);
+            for (k, v) in summary.as_object().into_iter().flatten() {
+                value[k] = v.clone();
+            }
+            let mut b = b.clone();
+            b.sort_by_key(|x| x["start_ms"].as_i64());
+            value["buckets"] = json!(b);
+            value
+        })
+        .collect();
+    let names: Vec<Value> = ranked.iter().map(|(id, ..)| group_name(&group_by, id, snapshot)).collect();
+
+    let mut scatter_query = QueryBuilder::new("SELECT at, data, ");
+    scatter_query.push(tps).push(" AS tps, ").push(dimension).push(" FROM request_logs");
+    push_list_filters(&mut scatter_query, &list, &window)?;
+    scatter_query.push(" ORDER BY random() LIMIT 600");
+    let sample = scatter_query.build().fetch_all(pool).await?;
+    let mut scatter = Vec::with_capacity(sample.len());
+    for row in sample {
+        let at: i64 = row.try_get(0)?;
+        let data: Value = row.try_get(1)?;
+        let tps: Option<f64> = row.try_get(2)?;
+        let group: Option<String> = row.try_get(3)?;
+        scatter.push(json!({
+            "timestamp_ms": at * 1000,
+            "group_id": group.unwrap_or_default(),
+            "model": data["upstream_model"].as_str().or(data["model"].as_str()).unwrap_or_default(),
+            "provider": data["channel_id"].as_str().unwrap_or_default(),
+            "ttft_ms": data["ttft_ms"].as_f64(),
+            "latency_ms": data["elapsed_ms"].as_f64(),
+            "tps": tps,
+            "output_tokens": data["usage"]["output_tokens"].as_f64().unwrap_or(0.0),
+            "failed": data["outcome"] != "success",
+            "model_substituted": false,
+        }));
+    }
+    scatter.sort_by_key(|p| p["timestamp_ms"].as_i64());
+
+    let mut failure_query = QueryBuilder::new(
+        "SELECT coalesce(data->>'upstream_model', data->>'model', ''), coalesce(data->>'channel_id', ''), count(*)::float8,
+                count(*) FILTER (WHERE data->>'outcome' <> 'success')::float8,
+                count(*) FILTER (WHERE data->>'outcome' <> 'success' AND (data->>'status')::int = 429)::float8,
+                count(*) FILTER (WHERE data->>'outcome' <> 'success' AND (data->>'status')::int >= 500)::float8,
+                count(*) FILTER (WHERE data->>'outcome' IN ('incomplete', 'cancelled'))::float8,
+                max(at) FILTER (WHERE data->>'outcome' <> 'success')
+         FROM request_logs",
+    );
+    push_list_filters(&mut failure_query, &list, &window)?;
+    failure_query.push(" GROUP BY 1, 2 HAVING count(*) FILTER (WHERE data->>'outcome' <> 'success') > 0 ORDER BY 4 DESC LIMIT 50");
+    let failure_rows = failure_query.build().fetch_all(pool).await?;
+    let mut failure_groups = Vec::with_capacity(failure_rows.len());
+    for row in failure_rows {
+        let model: String = row.try_get(0)?;
+        let channel: String = row.try_get(1)?;
+        let get = |i: usize| row.try_get::<Option<f64>, _>(i).map(|v| v.unwrap_or(0.0));
+        let (total, failed, limited, server, truncated) = (get(2)?, get(3)?, get(4)?, get(5)?, get(6)?);
+        let last: Option<i64> = row.try_get(7)?;
+        failure_groups.push(json!({
+            "model": model,
+            "model_id": model,
+            "provider": group_name("provider", &channel, snapshot)["label"],
+            "provider_id": channel,
+            "total_requests": total,
+            "model_total_requests": total,
+            "provider_total_requests": total,
+            "failed_requests": failed,
+            "rate_limited_429": limited,
+            "upstream_5xx": server,
+            "stream_truncated": truncated,
+            "force_cooldown": 0,
+            "other_failures": (failed - limited - server - truncated).max(0.0),
+            "last_failed_at_ms": last.map(|at| at * 1000),
+        }));
+    }
+    let horizon: Option<i64> = sqlx::query_scalar("SELECT min(at) FROM request_logs").fetch_one(pool).await?;
+    Ok(json!({
+        "window": insights_window_json(&window, &grid),
+        "tps_mode": if include_ttft { "include_ttft" } else { "exclude_ttft" },
+        "group_by": group_by,
+        "summary": summary,
+        "buckets": buckets,
+        "groups": names,
+        "series": series,
+        "scatter": scatter,
+        "substitution_pairs": [],
+        "failure_groups": failure_groups,
+        "coverage": {
+            "fact_requests": 0,
+            "retained_requests": summary["total_requests"],
+            "retention_start_ms": horizon.map(|at| at * 1000),
+            "is_truncated_by_retention": horizon.is_some_and(|at| at > window.from + 3_600),
+        },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
