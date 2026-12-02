@@ -1,21 +1,15 @@
 "use client";
 
 import {
-  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
-  CheckCircle2,
-  Clock3,
-  Coins,
-  Database,
+  ChevronRight,
   Eye,
   EyeOff,
-  Gauge,
   LayoutGrid,
-  Layers3,
   Plus,
   RotateCcw,
   Server,
@@ -23,7 +17,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Area,
@@ -77,15 +71,17 @@ import type {
 import {
   ActivityStrip,
   Delta,
-  KpiTile,
   ModelTrend,
   RollingNumber,
+  StatCard,
   TokenHeatmap,
   UsageShare,
   rankSeries,
   tooltipStyle,
 } from "./dashboard-widgets";
 import type { ShareRow } from "./dashboard-widgets";
+import { ModelName } from "./model-mark";
+import { SegmentBar, failureCause, formatDuration, formatRelative, tokenSegments } from "./request-view";
 import { ChannelProbeSummary, ProbeDrawer, ProbeOverview } from "./model-health";
 import {
   Badge,
@@ -316,134 +312,147 @@ export function Dashboard() {
   const anyLoading = stats.loading || timeseries.loading || health.loading || logs.loading;
   const recentMinutes = 5;
 
+  const spark = (pick: (point: TimeseriesPoint) => number | null) =>
+    points.map((point) => ({ label: formatShortTime(point.ts, bucketSecs), value: pick(point) }));
+  const bucketMinutes = bucketSecs / 60;
+  const pointCost = (point: TimeseriesPoint) => (point.estimated_cost > 0 ? point.estimated_cost : point.cost);
+  const logsLink = (
+    <Link href={query("/logs", { key_id: key })} className="inline-flex items-center gap-0.5 text-xs font-medium text-[var(--primary)] hover:underline">
+      请求日志
+      <ChevronRight className="h-3.5 w-3.5" />
+    </Link>
+  );
+
   const widgets: Record<WidgetId, () => ReactNode> = {
     requests: () => (
-      <KpiTile
-        label="请求数"
-        icon={<Activity className="h-4 w-4 text-[var(--primary)]" />}
+      <StatCard
+        size="hero"
+        label="请求"
+        action={logsLink}
         value={<RollingNumber value={data?.requests} format={(v) => formatNumber(Math.round(v))} />}
         delta={<Delta current={data?.requests} previous={span ? before?.requests : undefined} />}
-        footer={
-          <>
-            <span>重试 {formatNumber(data?.retries)}</span>
-            <span>切换 {formatNumber(data?.failover)}</span>
-          </>
-        }
+        stats={[
+          { label: "成功率", value: successRate === null ? "–" : percentFormat.format(successRate), tone: "good" },
+          { label: "成功", value: formatNumber(data?.success) },
+          { label: "失败", value: formatNumber(data?.failed), tone: data?.failed ? "bad" : undefined },
+          { label: "重试", value: formatNumber(data?.retries) },
+          { label: "切换", value: formatNumber(data?.failover), title: "切换到其他渠道重试的请求" },
+        ]}
+        spark={{ data: spark((point) => point.requests), color: "var(--series-1)", format: (v) => `${formatNumber(v)} 次` }}
       />
     ),
     success: () => (
-      <KpiTile
+      <StatCard
         label="成功率"
-        icon={<CheckCircle2 className="h-4 w-4 text-[var(--success)]" />}
         value={successRate === null ? "–" : percentFormat.format(successRate)}
         delta={<Delta current={successRate} previous={span ? previousSuccessRate : undefined} points />}
-        footer={
-          <>
-            <span className="text-[var(--danger)]">失败 {formatNumber(data?.failed)}</span>
-            <span>亲和 {totalRequests ? percentFormat.format((data?.affinity ?? 0) / totalRequests) : "–"}</span>
-          </>
-        }
+        stats={[
+          { label: "失败", value: formatNumber(data?.failed), tone: data?.failed ? "bad" : undefined },
+          { label: "亲和", value: totalRequests ? percentFormat.format((data?.affinity ?? 0) / totalRequests) : "–" },
+        ]}
+        spark={{
+          data: spark((point) => (point.requests ? point.success / point.requests : null)),
+          color: "var(--series-3)",
+          format: (v) => percentFormat.format(v),
+        }}
       />
     ),
     tokens: () => (
-      <KpiTile
-        label="Token 用量"
-        icon={<Layers3 className="h-4 w-4 text-[var(--primary)]" />}
+      <StatCard
+        size="hero"
+        label="Token"
         value={<RollingNumber value={data?.total_tokens ?? 0} format={formatCompact} />}
         delta={<Delta current={data?.total_tokens} previous={span ? before?.total_tokens : undefined} />}
-        footer={
-          <>
-            <span>输入 {formatCompact(data?.input_tokens)}</span>
-            <span>输出 {formatCompact(data?.output_tokens)}</span>
-            <span>推理 {formatCompact(data?.reasoning_tokens)}</span>
-            <span>缓存读 {formatCompact(data?.cached_tokens)}</span>
-          </>
-        }
+        stats={[
+          { label: "输入", value: formatCompact(data?.input_tokens) },
+          { label: "输出", value: formatCompact(data?.output_tokens) },
+          { label: "缓存读", value: formatCompact(data?.cached_tokens) },
+          { label: "推理", value: formatCompact(data?.reasoning_tokens) },
+        ]}
+        spark={{ data: spark((point) => point.total_tokens), color: "var(--primary)", format: (v) => `${formatCompact(v)} Token` }}
       />
     ),
     cost: () => (
-      <KpiTile
+      <StatCard
         label="费用"
-        icon={<Coins className="h-4 w-4 text-[var(--success)]" />}
+        action={
+          pricedShare && pricedShare.priced < pricedShare.total ? (
+            <Link href="/settings" className="text-xs text-[var(--warning)] hover:underline" title="部分请求的模型没有单价，费用未计入">
+              已定价 {formatNumber(pricedShare.priced)}/{formatNumber(pricedShare.total)}
+            </Link>
+          ) : (
+            <PanelLink href="/settings">单价</PanelLink>
+          )
+        }
         value={<RollingNumber value={costOf(data)} format={formatCost} />}
         delta={<Delta current={costOf(data)} previous={span ? costOf(before) : undefined} invert />}
-        footer={
-          <>
-            <span>{totalRequests ? `每请求 ${formatCost(costOf(data) / totalRequests)}` : "每请求 –"}</span>
-            {pricedShare && pricedShare.priced < pricedShare.total ? (
-              <Link href="/settings" className="text-[var(--warning)] hover:underline" title="部分请求的模型没有单价，费用未计入">
-                已定价 {formatNumber(pricedShare.priced)}/{formatNumber(pricedShare.total)}
-              </Link>
-            ) : (
-              <PanelLink href="/settings">单价</PanelLink>
-            )}
-          </>
-        }
+        stats={[{ label: "每请求", value: totalRequests ? formatCost(costOf(data) / totalRequests) : "–" }]}
+        spark={{ data: spark(pointCost), color: "var(--series-4)", format: formatCost }}
       />
     ),
     rpm: () => (
-      <KpiTile
-        label={`实时 RPM · 最近 ${recentMinutes} 分钟`}
-        icon={<Gauge className="h-4 w-4 text-[var(--primary)]" />}
+      <StatCard
+        label={`RPM · 最近 ${recentMinutes} 分钟`}
         value={<RollingNumber value={(recent.data?.requests ?? 0) / recentMinutes} format={(v) => v.toFixed(1)} />}
-        footer={
-          <>
-            <span>TPM {formatCompact((recent.data?.total_tokens ?? 0) / recentMinutes)}</span>
-            <span>失败 {formatNumber(recent.data?.failed ?? 0)}</span>
-          </>
-        }
+        stats={[
+          { label: "TPM", value: formatCompact((recent.data?.total_tokens ?? 0) / recentMinutes) },
+          { label: "失败", value: formatNumber(recent.data?.failed ?? 0), tone: recent.data?.failed ? "bad" : undefined },
+        ]}
+        spark={{
+          data: spark((point) => point.requests / bucketMinutes),
+          color: "var(--series-3)",
+          format: (v) => `${v.toFixed(2)} RPM`,
+        }}
       />
     ),
     cache: () => (
-      <KpiTile
+      <StatCard
         label="缓存命中率"
-        icon={<Database className="h-4 w-4 text-[var(--success)]" />}
         value={cacheRateOf(data) === null ? "–" : percentFormat.format(cacheRateOf(data)!)}
         delta={<Delta current={cacheRateOf(data)} previous={span ? cacheRateOf(before) : undefined} points />}
-        footer={
-          <>
-            <span title="缓存读取 Token / 输入 Token">缓存读 / 输入</span>
-            <span>前缀命中 {formatNumber(data?.prefix_hits)}</span>
-          </>
-        }
+        stats={[
+          { label: "缓存读", value: formatCompact(data?.cached_tokens), title: "缓存读取 Token / 输入 Token" },
+          { label: "前缀命中", value: formatNumber(data?.prefix_hits) },
+        ]}
+        spark={{
+          data: spark((point) => (point.input_tokens ? point.cached_tokens / point.input_tokens : null)),
+          color: "var(--text-muted)",
+          format: (v) => percentFormat.format(v),
+        }}
       />
     ),
     latency: () => (
-      <KpiTile
+      <StatCard
         label="平均首 Token 延迟"
-        icon={<Clock3 className="h-4 w-4 text-[var(--warning)]" />}
         value={formatMs(data?.avg_ttft_ms)}
         delta={<Delta current={data?.avg_ttft_ms} previous={span ? before?.avg_ttft_ms : undefined} invert />}
-        footer={
-          <>
-            <span>P95 {formatMs(data?.p95_ttft_ms)}</span>
-            <span>总耗时 {formatMs(data?.avg_elapsed_ms)}</span>
-          </>
-        }
+        stats={[
+          { label: "P95", value: formatMs(data?.p95_ttft_ms) },
+          { label: "总耗时", value: formatMs(data?.avg_elapsed_ms) },
+        ]}
+        spark={{ data: spark((point) => point.avg_ttft_ms), color: "var(--series-2)", format: formatMs }}
       />
     ),
     channels_health: () => (
-      <KpiTile
+      <StatCard
         label="渠道健康"
-        icon={<Server className="h-4 w-4 text-[var(--primary)]" />}
-        value={
-          enabledChannels.length ? `${enabledChannels.length - unhealthyChannels.length} / ${enabledChannels.length}` : "–"
-        }
+        action={<PanelLink href="/channels">管理</PanelLink>}
+        value={enabledChannels.length ? `${enabledChannels.length - unhealthyChannels.length}/${enabledChannels.length}` : "–"}
         delta={
           unhealthyChannels.length ? (
-            <span className="inline-flex items-center gap-1 text-[var(--warning)]">
+            <span className="inline-flex items-center gap-1 text-xs text-[var(--warning)]">
               <AlertTriangle className="h-3 w-3" aria-hidden="true" />
               {unhealthyChannels.length} 个异常
             </span>
           ) : enabledChannels.length ? (
-            <span className="text-[var(--success)]">全部正常</span>
+            <span className="text-xs text-[var(--success)]">全部正常</span>
           ) : undefined
         }
-        footer={<PanelLink href="/channels">管理渠道</PanelLink>}
+        stats={[{ label: "已启用", value: formatNumber(enabledChannels.length) }]}
       />
     ),
     model_trend: () => (
-      <Panel title="模型 Token 趋势" detail={`按模型堆叠 · ${granularity}`} padded className="h-full">
+      <Panel title="Token 趋势" detail={`按模型堆叠 · ${granularity}`} padded className="h-full">
         {timeseries.loading && !timeseries.data ? (
           <Loading />
         ) : (
@@ -452,9 +461,9 @@ export function Dashboard() {
       </Panel>
     ),
     model_share: () => (
-      <Panel title="用量占比" detail="当前时段" padded className="h-full">
+      <Card className="h-full overflow-hidden">
         {stats.loading && !data ? <Loading /> : <UsageShare rows={shareRows} lens={shareLens} onLens={setShareLens} />}
-      </Panel>
+      </Card>
     ),
     traffic: () => (
       <Panel
@@ -570,7 +579,10 @@ export function Dashboard() {
           <Empty title="尚未配置渠道" action={<PanelLink href="/channels?new=1">添加第一个渠道</PanelLink>} />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {channelList.map((ch) => {
+            {[...channelList]
+              .sort((a, b) => b.priority - a.priority || Number(b.enabled) - Number(a.enabled) || b.weight - a.weight)
+              .map((ch, index, sorted) => {
+              const tierStart = index === 0 || sorted[index - 1].priority !== ch.priority;
               const rt = runtimeChannels[ch.id];
               const inFlight = rt?.in_flight ?? 0;
               const maxConc = rt?.max_concurrency ?? ch.max_concurrency;
@@ -580,7 +592,16 @@ export function Dashboard() {
               const share = totalRequests > 0 && traffic ? traffic.requests / totalRequests : 0;
               const okRate = traffic?.requests ? traffic.success / traffic.requests : null;
               return (
-                <div key={ch.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/30 p-3.5 space-y-2.5">
+                <Fragment key={ch.id}>
+                {tierStart && (
+                  <div className="col-span-full flex items-center gap-2 pt-1 text-[11px] text-[var(--text-muted)] first:pt-0">
+                    <span className="font-semibold text-[var(--text-secondary)]">优先级 {ch.priority}</span>
+                    <span>{index === 0 ? "首选组" : "备用组 · 上一组全部不可用时启用"}</span>
+                    <span className="h-px flex-1 bg-[var(--border)]" />
+                    {index === 0 && <PanelLink href="/routing">查看调度</PanelLink>}
+                  </div>
+                )}
+                <div className={cn("rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/30 p-3.5 space-y-2.5", !ch.enabled && "opacity-60")}>
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
@@ -633,6 +654,7 @@ export function Dashboard() {
                     )}
                   </div>
                 </div>
+                </Fragment>
               );
             })}
           </div>
@@ -672,9 +694,20 @@ export function Dashboard() {
               <tbody className="divide-y divide-[var(--border)]">
                 {(logs.data ?? []).map((log) => (
                   <tr key={log.request_id} className="hover:bg-[var(--surface-hover)]">
-                    <td className="px-4 py-2.5 whitespace-nowrap text-[var(--text-muted)]">{formatDate(log.at)}</td>
+                    <td className="relative px-4 py-2.5 whitespace-nowrap text-[var(--text-secondary)]" title={formatDate(log.at)}>
+                      <span
+                        aria-hidden
+                        className="absolute inset-y-1.5 left-0 w-[3px] rounded-r"
+                        style={{ background: log.outcome === "success" ? "var(--success)" : log.outcome === "failed" ? "var(--danger)" : log.outcome === "incomplete" ? "var(--warning)" : "var(--series-other)" }}
+                      />
+                      {formatRelative(log.at)}
+                    </td>
                     <td className="px-4 py-2.5">
-                      <div className="font-medium text-[var(--text)]">{log.model ?? "–"}</div>
+                      {log.model ? (
+                        <ModelName model={log.model} className="max-w-[260px] font-medium text-[var(--text)]" />
+                      ) : (
+                        <div className="text-[var(--text-muted)]">–</div>
+                      )}
                       <div className="text-[11px] text-[var(--text-muted)]">
                         {log.origin === "anthropic" ? "Anthropic Messages" : apiLabels[log.api] ?? log.api}
                       </div>
@@ -686,15 +719,24 @@ export function Dashboard() {
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-1.5">
                         <Outcome value={log.outcome} />
-                        {log.failover && <Badge tone="warn">Failover</Badge>}
+                        {log.failover && <Badge tone="warn">切换 {log.retries ?? 0}</Badge>}
                       </div>
+                      {failureCause(log) && (
+                        <div className="mt-0.5 max-w-[200px] truncate text-[11px] text-[var(--danger)]">{failureCause(log)!.title}</div>
+                      )}
                     </td>
-                    <td className="px-4 py-2.5 text-right tabular-nums text-[var(--text-secondary)]">
-                      {formatMs(log.ttft_ms)} / {formatMs(log.elapsed_ms)}
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                      <div>{formatDuration(log.elapsed_ms)}</div>
+                      <div className="text-[11px] text-[var(--text-muted)]">首 {formatDuration(log.ttft_ms)}</div>
                     </td>
                     <td className="px-4 py-2.5 text-right tabular-nums text-[var(--text-muted)]">
-                      <div>{formatNumber(log.usage?.total_tokens)}</div>
-                      {typeof log.cost_usd === "number" && <div className="text-[11px]">{formatCost(log.cost_usd)}</div>}
+                      <div className="ml-auto w-24">
+                        <div className="flex justify-between gap-2 font-mono">
+                          <span className="text-[var(--text)]">{formatCompact(log.usage?.total_tokens)}</span>
+                          <span className="text-[11px]">{typeof log.cost_usd === "number" ? formatCost(log.cost_usd) : ""}</span>
+                        </div>
+                        {tokenSegments(log.usage).length > 0 && <SegmentBar segments={tokenSegments(log.usage)} className="mt-1 h-1" />}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5 text-right">
                       <Link

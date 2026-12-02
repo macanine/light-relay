@@ -262,6 +262,14 @@ pub(crate) struct Selection<'a> {
     pub prefix_depth: usize,
     pub affinity: bool,
     pub preserve_affinity: bool,
+    /// Why this candidate won, for the routing trace: `hard_binding`, `session_affinity`,
+    /// `prefix_affinity`, `only_candidate` or `weighted_round_robin`.
+    pub reason: &'static str,
+    pub priority: i32,
+    /// True when a higher configured priority tier had no usable candidate.
+    pub degraded: bool,
+    pub effective_weight: i64,
+    pub tier_size: usize,
 }
 
 pub(crate) struct Permit {
@@ -555,14 +563,26 @@ impl Routing {
             *score = score.saturating_sub(total);
         }
 
+        let tier_size = candidates.len();
         let Candidate {
             route_index,
             channel_index,
             account_index,
             prefix_depth,
             affinity,
-            ..
+            effective_weight,
         } = candidates[winner];
+        let reason = if hard.is_some() {
+            "hard_binding"
+        } else if affinity {
+            "session_affinity"
+        } else if prefix_depth > 0 {
+            "prefix_affinity"
+        } else if tier_size == 1 {
+            "only_candidate"
+        } else {
+            "weighted_round_robin"
+        };
         let route = eligible[route_index];
         let channel = &snapshot.channels[channel_index];
         let state = channels
@@ -596,6 +616,255 @@ impl Routing {
             prefix_depth,
             affinity,
             preserve_affinity: preserve_affinity && !affinity,
+            reason,
+            priority,
+            degraded: highest_configured.is_some_and(|top| top > priority),
+            effective_weight,
+            tier_size,
+        })
+    }
+
+    /// A read-only explanation of how `select` would treat `model` on `api` right now, with no
+    /// session, prefix or resource binding: every configured route, why it can or cannot take
+    /// traffic, its priority tier, its effective weight and the share of traffic smooth weighted
+    /// round-robin gives it within the tier that is currently serving. It mirrors `select`'s
+    /// filters and arithmetic but changes no round-robin credit, selection clock or permit.
+    pub(crate) fn plan(
+        &self,
+        snapshot: &Snapshot,
+        model: &str,
+        api: Api,
+        endpoint_ok: impl Fn(&Channel, &str) -> bool,
+    ) -> Value {
+        let instant = Instant::now();
+        let settings = &snapshot.settings;
+        let enabled = self.matching_routes(snapshot, model, api);
+        // Show disabled routes for the same public name too, so an operator can see why they are
+        // idle; the matched pattern (exact name or wildcard) decides which name that is.
+        let pattern = enabled.first().map_or(model, |route| route.model.as_str());
+        let routes: Vec<&ModelRoute> = snapshot
+            .routes
+            .iter()
+            .filter(|route| route.model == pattern && route.apis.contains(&api))
+            .collect();
+        let mut scheduler = self.scheduler.lock().expect("routing state poisoned");
+        scheduler.observe(snapshot);
+        let channels = &scheduler.channels;
+        let mut candidates = Vec::new();
+        let mut highest_configured: Option<i32> = None;
+        for route in routes {
+            let channel = snapshot.channels.iter().find(|c| c.id == route.channel_id);
+            let priority = route
+                .priority
+                .unwrap_or(channel.map_or(0, |channel| channel.priority));
+            let base_weight = route
+                .weight
+                .unwrap_or(channel.map_or(0, |channel| channel.weight));
+            let target = upstream_model(route, model).into_owned();
+            let mut entry = json!({
+                "route_id": route.id,
+                "channel_id": route.channel_id,
+                "upstream_model": target,
+                "priority": priority,
+                "priority_source": if route.priority.is_some() { "route" } else { "channel" },
+                "base_weight": base_weight,
+                "weight_source": if route.weight.is_some() { "route" } else { "channel" },
+                "keys": [],
+            });
+            let fail = |entry: &mut Value, reason: &str| {
+                entry["status"] = json!("excluded");
+                entry["reason"] = json!(reason);
+            };
+            let Some(channel) = channel else {
+                fail(&mut entry, "channel_missing");
+                candidates.push((priority, None, entry));
+                continue;
+            };
+            entry["channel_name"] = json!(channel.name);
+            entry["provider"] = json!(channel.provider);
+            let state = channels
+                .get(&channel.id)
+                .filter(|state| state.generation == channel.generation);
+            let limit = state.map_or(channel.max_concurrency, |state| {
+                channel.max_concurrency.min(state.max_concurrency)
+            });
+            let active = state.map_or(0, |state| state.in_flight.load(Ordering::Relaxed));
+            entry["in_flight"] = json!(active);
+            entry["limit"] = json!(limit);
+            entry["max_concurrency"] = json!(channel.max_concurrency);
+            // Per-key readings, in the order `select` would consider them.
+            let mut next_key: Option<(u64, usize, f64)> = None;
+            let mut keys = Vec::new();
+            for (index, account) in channel.accounts().enumerate() {
+                let name = if index == 0 {
+                    "主密钥".to_owned()
+                } else {
+                    channel.upstream_keys[index - 1].name.clone()
+                };
+                let key = state
+                    .and_then(|state| state.keys.get(account.id))
+                    .filter(|key| key.generation == account.generation);
+                let health = key.and_then(|key| key.model(api, &target));
+                let (status, remaining) = match key {
+                    None => ("pending", 0),
+                    Some(key) if key.quarantined_until.is_some_and(|t| t > instant) => {
+                        ("quarantined", remaining_ms(key.quarantined_until, instant))
+                    }
+                    Some(key) if key.unreachable_until.is_some_and(|t| t > instant) => {
+                        ("unreachable", remaining_ms(key.unreachable_until, instant))
+                    }
+                    Some(key) if key.throttled_until.is_some_and(|t| t > instant) => {
+                        ("throttled", remaining_ms(key.throttled_until, instant))
+                    }
+                    Some(_) => match health {
+                        Some(h) if h.open_until.is_some_and(|t| t > instant) => {
+                            ("breaker_open", remaining_ms(h.open_until, instant))
+                        }
+                        Some(h) if h.probe_active() => ("probing", 0),
+                        Some(h) if h.open_until.is_some() => ("half_open", 0),
+                        _ => ("ready", 0),
+                    },
+                };
+                let factor = health.map_or(1.0, ModelHealth::effective_factor);
+                let selectable = matches!(status, "ready" | "half_open");
+                if selectable {
+                    let last = key.map_or(0, |key| key.last_selected);
+                    if next_key.is_none_or(|(best, ..)| last < best) {
+                        next_key = Some((last, index, factor));
+                    }
+                }
+                keys.push(json!({
+                    "id": account.id,
+                    "name": name,
+                    "status": status,
+                    "remaining_ms": remaining,
+                    "health_factor": factor,
+                    "success_ewma": health.map_or(1.0, |h| h.success_ewma),
+                    "latency_ms": health.map_or(0.0, |h| h.latency_ms),
+                    "failures": health.map_or(0, |h| h.failures),
+                }));
+            }
+            if let Some((_, index, _)) = next_key {
+                keys[index]["next"] = json!(true);
+            }
+            entry["keys"] = Value::Array(keys);
+            let reason = if !route.enabled {
+                Some("route_disabled")
+            } else if !channel.enabled {
+                Some("channel_disabled")
+            } else if base_weight == 0 {
+                Some("weight_zero")
+            } else if channel.max_concurrency == 0 {
+                Some("concurrency_zero")
+            } else if !endpoint_ok(channel, &target) {
+                Some("endpoint_unavailable")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                fail(&mut entry, reason);
+                candidates.push((priority, None, entry));
+                continue;
+            }
+            highest_configured = Some(highest_configured.map_or(priority, |top| top.max(priority)));
+            let Some((_, _, health_factor)) = next_key else {
+                fail(&mut entry, "no_available_key");
+                candidates.push((priority, None, entry));
+                continue;
+            };
+            if active >= limit {
+                fail(&mut entry, "concurrency_full");
+                candidates.push((priority, None, entry));
+                continue;
+            }
+            let load_factor = 1.0 - 0.5 * (active as f64 / limit as f64);
+            let effective = (f64::from(base_weight) * health_factor * load_factor * 100.0)
+                .round()
+                .max(1.0) as i64;
+            let credit = state
+                .and_then(|state| state.weights.get(&api))
+                .and_then(|weights| weights.get(&route.id))
+                .copied()
+                .unwrap_or(0);
+            entry["status"] = json!("ready");
+            entry["health_factor"] = json!(health_factor);
+            entry["load_factor"] = json!(load_factor);
+            entry["effective_weight"] = json!(effective);
+            candidates.push((priority, Some((effective, credit)), entry));
+        }
+        drop(scheduler);
+
+        let serving = candidates
+            .iter()
+            .filter(|(_, ready, _)| ready.is_some())
+            .map(|(priority, ..)| *priority)
+            .max();
+        let blocked = !settings.failover && serving.is_some() && serving != highest_configured;
+        let active = serving.filter(|_| !blocked);
+        let total: i64 = candidates
+            .iter()
+            .filter(|(priority, ready, _)| ready.is_some() && Some(*priority) == active)
+            .map(|(_, ready, _)| ready.unwrap().0)
+            .sum();
+        // The next pick of one smooth weighted round-robin step, absent any affinity.
+        let next_route = candidates
+            .iter()
+            .filter(|(priority, ready, _)| ready.is_some() && Some(*priority) == active)
+            .max_by(|(_, a, x), (_, b, y)| {
+                let (a, b) = (a.unwrap(), b.unwrap());
+                (a.1 + a.0)
+                    .cmp(&(b.1 + b.0))
+                    .then_with(|| y["route_id"].as_str().cmp(&x["route_id"].as_str()))
+            })
+            .map(|(_, _, entry)| entry["route_id"].clone());
+        let mut tiers: BTreeMap<std::cmp::Reverse<i32>, Vec<Value>> = BTreeMap::new();
+        for (priority, ready, mut entry) in candidates {
+            if let Some((effective, _)) = ready.filter(|_| Some(priority) == active) {
+                entry["share"] = json!(effective as f64 / total.max(1) as f64);
+                entry["next"] = json!(Some(&entry["route_id"]) == next_route.as_ref());
+            } else if ready.is_some() {
+                entry["status"] = json!("standby");
+                entry["reason"] = json!(if blocked && Some(priority) == serving {
+                    "failover_disabled"
+                } else {
+                    "lower_priority"
+                });
+            }
+            tiers
+                .entry(std::cmp::Reverse(priority))
+                .or_default()
+                .push(entry);
+        }
+        let tiers: Vec<Value> = tiers
+            .into_iter()
+            .map(|(std::cmp::Reverse(priority), mut candidates)| {
+                candidates.sort_by(|a, b| {
+                    let rank = |v: &Value| match v["status"].as_str() {
+                        Some("ready") => 0,
+                        Some("standby") => 1,
+                        _ => 2,
+                    };
+                    rank(a).cmp(&rank(b)).then_with(|| {
+                        b["effective_weight"]
+                            .as_i64()
+                            .cmp(&a["effective_weight"].as_i64())
+                    })
+                });
+                json!({
+                    "priority": priority,
+                    "active": Some(priority) == active,
+                    "candidates": candidates,
+                })
+            })
+            .collect();
+        json!({
+            "model": model,
+            "pattern": pattern,
+            "api": api,
+            "active_priority": active,
+            "highest_priority": highest_configured,
+            "failover_blocked": blocked,
+            "tiers": tiers,
         })
     }
 
@@ -1269,6 +1538,84 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(choices, ["a", "a", "b", "a", "a", "a", "b", "a"]);
+    }
+
+    fn plan_of(runtime: &Routing, snapshot: &Snapshot) -> Value {
+        runtime.plan(snapshot, "chat", Api::Chat, |_, _| true)
+    }
+
+    fn candidate<'a>(plan: &'a Value, route: &str) -> &'a Value {
+        plan["tiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|tier| tier["candidates"].as_array().unwrap())
+            .find(|c| c["route_id"] == route)
+            .unwrap()
+    }
+
+    #[test]
+    fn plan_predicts_select_without_changing_it() {
+        let runtime = Routing::new();
+        let mut snapshot = fixture();
+        snapshot.routes[1].weight = Some(3);
+        let plan = plan_of(&runtime, &snapshot);
+        assert_eq!(candidate(&plan, "a")["share"], 0.75);
+        assert_eq!(candidate(&plan, "b")["share"], 0.25);
+        for _ in 0..8 {
+            let plan = plan_of(&runtime, &snapshot);
+            let predicted = ["a", "b"]
+                .into_iter()
+                .find(|id| candidate(&plan, id)["next"] == true)
+                .unwrap();
+            let chosen = pick(&runtime, &snapshot, "chat", Api::Chat, None, None).unwrap();
+            assert_eq!(chosen.channel.id, predicted);
+            assert_eq!(chosen.reason, "weighted_round_robin");
+            assert_eq!(chosen.tier_size, 2);
+        }
+    }
+
+    #[test]
+    fn plan_explains_exclusions_and_standby_tiers() {
+        let runtime = Routing::new();
+        let mut snapshot = fixture();
+        snapshot.channels[1].max_concurrency = 1;
+        snapshot.routes[1].priority = Some(1);
+        let plan = plan_of(&runtime, &snapshot);
+        assert_eq!(plan["active_priority"], 1);
+        assert_eq!(candidate(&plan, "a")["status"], "ready");
+        assert_eq!(candidate(&plan, "b")["status"], "standby");
+        assert_eq!(candidate(&plan, "b")["reason"], "lower_priority");
+
+        let held = pick(&runtime, &snapshot, "chat", Api::Chat, None, None).unwrap();
+        assert_eq!(held.reason, "only_candidate");
+        let plan = plan_of(&runtime, &snapshot);
+        assert_eq!(candidate(&plan, "a")["reason"], "concurrency_full");
+        assert_eq!(plan["active_priority"], 0);
+        let degraded = pick(&runtime, &snapshot, "chat", Api::Chat, None, None).unwrap();
+        assert!(degraded.degraded);
+        drop(degraded);
+
+        let strict = Snapshot {
+            channels: snapshot.channels.clone(),
+            routes: snapshot.routes.clone(),
+            settings: Settings {
+                failover: false,
+                ..Settings::default()
+            },
+            ..Snapshot::default()
+        };
+        let plan = plan_of(&runtime, &strict);
+        assert_eq!(plan["failover_blocked"], true);
+        assert_eq!(plan["active_priority"], Value::Null);
+        assert_eq!(candidate(&plan, "b")["reason"], "failover_disabled");
+        drop(held);
+
+        snapshot.channels[0].enabled = false;
+        snapshot.routes[1].enabled = false;
+        let plan = plan_of(&runtime, &snapshot);
+        assert_eq!(candidate(&plan, "b")["reason"], "channel_disabled");
+        assert_eq!(candidate(&plan, "a")["reason"], "route_disabled");
     }
 
     #[test]

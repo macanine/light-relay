@@ -159,6 +159,18 @@ export function ChannelHealthBadge({
       </Badge>
     );
   }
+  // Channel-level cooldowns are the minimum over keys, so with several keys one healthy key hides
+  // the others' state; read the keys individually.
+  const keys = runtime.upstream_keys ? Object.values(runtime.upstream_keys) : [];
+  const cooling = keys.filter((key) => !key.available).length;
+  if (keys.length > 1 && cooling > 0 && cooling < keys.length) {
+    return (
+      <Badge tone="warn">
+        <span className="h-1.5 w-1.5 rounded-full bg-[var(--warning)]" />
+        {cooling}/{keys.length} 把密钥冷却中
+      </Badge>
+    );
+  }
   if (runtime.quarantined) {
     const cd = formatCooldown(runtime.quarantine_ms);
     return (
@@ -190,6 +202,15 @@ export function ChannelHealthBadge({
       <Badge tone="warn">
         <span className="h-1.5 w-1.5 rounded-full bg-[var(--warning)]" />
         部分熔断 ({openModels})
+      </Badge>
+    );
+  }
+  const halfOpen = runtime.models.filter((m) => m.circuit === "half_open").length;
+  if (halfOpen > 0) {
+    return (
+      <Badge tone="warn">
+        <span className="h-1.5 w-1.5 rounded-full bg-[var(--warning)]" />
+        待探测恢复 ({halfOpen})
       </Badge>
     );
   }

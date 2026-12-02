@@ -19,7 +19,8 @@ import { errorMessage, useApi, useResource } from "../lib/api";
 import { useRoutingStream } from "../lib/routing-stream";
 import { apiLabels, errorLabel, formatDate, formatMs, label, outcomeLabel, query } from "../lib/types";
 import type { Channel, RouteEvent } from "../lib/types";
-import { Badge, Button, Details, Empty, ErrorBox, Input, Loading, Panel, PanelLink, Switch, cn } from "./ui";
+import { Scheduling, selectionReasons } from "./scheduling";
+import { Badge, Button, Details, Empty, ErrorBox, Input, Loading, Panel, PanelLink, Switch, Tabs, cn } from "./ui";
 
 const graph = [
   { name: "请求接收", icon: Radio, stages: ["received", "model_mapped"] },
@@ -52,6 +53,14 @@ const descriptions: Record<string, string> = {
   health: "渠道健康状态更新",
 };
 
+const selectionShort: Record<string, string> = {
+  hard_binding: "资源硬绑定",
+  session_affinity: "会话亲和",
+  prefix_affinity: "前缀亲和",
+  only_candidate: "唯一候选",
+  weighted_round_robin: "加权轮询",
+};
+
 const streamLabels = { connecting: "连接中", live: "实时推送中", reconnecting: "重连中", paused: "已暂停" };
 
 function eventStatus(event?: RouteEvent) {
@@ -69,6 +78,14 @@ function eventStatus(event?: RouteEvent) {
     }
   }
   if (event?.stage === "failover") return { text: descriptions.failover, tone: "warn" as const };
+  if (event?.stage === "channel_selected") {
+    const detail = (event.detail ?? {}) as { reason?: string; degraded?: boolean };
+    const why = detail.reason ? selectionShort[detail.reason] : undefined;
+    return {
+      text: `已选择渠道${why ? ` · ${why}` : ""}${detail.degraded ? " · 已降级" : ""}`,
+      tone: detail.degraded ? ("warn" as const) : ("neutral" as const),
+    };
+  }
   return { text: event ? descriptions[event.stage] ?? label(event.stage) : "", tone: "neutral" as const };
 }
 
@@ -171,6 +188,13 @@ const eventFieldLabels: Record<string, string> = {
   elapsed_ms: "耗时",
   reason: "原因",
   error: "错误",
+  priority: "优先级",
+  degraded: "已降级到低优先级",
+  effective_weight: "有效权重",
+  tier_size: "同组候选数",
+  excluded: "本次已排除的账号数",
+  upstream_key_id: "上游密钥",
+  from_upstream_key_id: "原上游密钥",
 };
 
 function EventDetail({ detail, names }: { detail: unknown; names: Map<string, string> }) {
@@ -185,6 +209,8 @@ function EventDetail({ detail, names }: { detail: unknown; names: Map<string, st
     if (key === "outcome" && typeof value === "string") text = outcomeLabel(value);
     if (key === "elapsed_ms") text = formatMs(value);
     if (key === "unit" && value === "boundaries") text = "边界";
+    if (key === "reason" && typeof value === "string") text = selectionReasons[value] ?? errorLabel(value);
+    if (key === "effective_weight" && typeof value === "number") text = (value / 100).toFixed(2);
     return [{ key, label: eventFieldLabels[key] ?? label(key), text }];
   });
 
@@ -304,6 +330,8 @@ type RequestGroup = {
   channelId?: string;
   finished?: { outcome?: string; status?: number; elapsed_ms?: number; error?: string };
   failovers: number;
+  reason?: string;
+  degraded?: boolean;
 };
 
 /** Collapses the flat event stream into one entry per request, most recently active first. */
@@ -322,6 +350,10 @@ function groupByRequest(events: RouteEvent[]): RequestGroup[] {
     if (event.stage === "health" && typeof detail.model === "string") group.model ??= detail.model;
     if (event.channel_id) group.channelId = event.channel_id;
     if (event.stage === "failover") group.failovers += 1;
+    if (event.stage === "channel_selected") {
+      group.reason = typeof detail.reason === "string" ? detail.reason : undefined;
+      group.degraded = detail.degraded === true;
+    }
     if (event.stage === "finished") group.finished = detail as RequestGroup["finished"];
   }
   return [...groups.values()].sort((left, right) => right.latest.seq - left.latest.seq);
@@ -378,6 +410,12 @@ function RequestRow({
               {finished?.status != null && <span className="text-[var(--text-muted)]">HTTP {finished.status}</span>}
               {finished?.elapsed_ms != null && <span className="text-[var(--text-muted)]">{formatMs(finished.elapsed_ms)}</span>}
               {group.failovers > 0 && <Badge tone="warn">切换 {group.failovers} 次</Badge>}
+              {group.reason && (
+                <span className="text-[11px] text-[var(--text-muted)]" title={selectionReasons[group.reason]}>
+                  {selectionShort[group.reason] ?? group.reason}
+                  {group.degraded ? " · 已降级" : ""}
+                </span>
+              )}
               {finished?.error && <span className="text-[var(--danger)]">{errorLabel(finished.error)}</span>}
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--text-muted)]">
@@ -422,6 +460,119 @@ function RequestRow({
         </div>
       )}
     </div>
+  );
+}
+
+type Step = { tone: "neutral" | "good" | "warn" | "bad"; title: string; detail?: string };
+
+/** The request's routing decisions, read from its events, as plain sentences in order. */
+function decisionSteps(events: RouteEvent[], names: Map<string, string>): Step[] {
+  const steps: Step[] = [];
+  const name = (id?: unknown) => (typeof id === "string" ? names.get(id) ?? id : "未知渠道");
+  for (const event of events) {
+    const d = (event.detail ?? {}) as Record<string, unknown>;
+    switch (event.stage) {
+      case "model_mapped":
+        steps.push({
+          tone: d.candidate_count ? "neutral" : "bad",
+          title: `请求模型「${d.model ?? "?"}」匹配到 ${d.candidate_count ?? 0} 条路由`,
+          detail: d.candidate_count ? undefined : "没有路由，返回 model_not_found",
+        });
+        break;
+      case "session_identified":
+        steps.push({
+          tone: "neutral",
+          title: d.hard_bound
+            ? "请求引用了上游资源，只能发往创建它的账号"
+            : d.bound
+              ? "识别到会话，且有上次使用的账号，优先回到该账号"
+              : d.present
+                ? "识别到会话，但还没有绑定账号"
+                : "没有识别到会话标识，不做会话亲和",
+        });
+        break;
+      case "candidates_filtered":
+        steps.push({
+          tone: d.eligible ? "neutral" : "bad",
+          title: `${d.enabled ?? 0} 条路由的渠道已启用，其中 ${d.eligible ?? 0} 条支持本次请求的协议与参数`,
+        });
+        break;
+      case "failover":
+        steps.push({
+          tone: "warn",
+          title: `「${name(d.from)}」失败，切换上游`,
+          detail: typeof d.reason === "string" ? errorLabel(d.reason) : undefined,
+        });
+        break;
+      case "channel_selected": {
+        const reason = typeof d.reason === "string" ? selectionReasons[d.reason] : undefined;
+        const facts = [
+          typeof d.priority === "number" ? `优先级 ${d.priority}` : "",
+          typeof d.tier_size === "number" ? `同组 ${d.tier_size} 个可用候选` : "",
+          typeof d.effective_weight === "number" && d.reason === "weighted_round_robin"
+            ? `有效权重 ${(d.effective_weight / 100).toFixed(2)}`
+            : "",
+          d.degraded ? "高优先级组不可用，已降级" : "",
+        ].filter(Boolean);
+        steps.push({
+          tone: d.degraded ? "warn" : "neutral",
+          title: `第 ${d.attempt ?? 1} 次尝试：选择「${name(event.channel_id)}」${d.upstream_model ? ` → ${d.upstream_model}` : ""}`,
+          detail: [reason, facts.join(" · ")].filter(Boolean).join("；"),
+        });
+        break;
+      }
+      case "upstream_response":
+        if (typeof d.status === "number" && d.status >= 400)
+          steps.push({ tone: "warn", title: `上游返回 HTTP ${d.status}` });
+        break;
+      case "migration":
+        steps.push({
+          tone: "warn",
+          title: `会话从「${name(d.from)}」迁移到「${name(event.channel_id)}」`,
+          detail: typeof d.prefix_opportunity_loss === "number" ? `损失前缀深度 ${d.prefix_opportunity_loss}` : undefined,
+        });
+        break;
+      case "finished": {
+        const outcome = typeof d.outcome === "string" ? d.outcome : "";
+        steps.push({
+          tone: outcome === "success" ? "good" : outcome === "failed" ? "bad" : "warn",
+          title: `${outcomeLabel(outcome)}${typeof d.status === "number" ? ` · HTTP ${d.status}` : ""}${typeof d.elapsed_ms === "number" ? ` · ${formatMs(d.elapsed_ms)}` : ""}`,
+          detail: typeof d.error === "string" && d.error ? errorLabel(d.error) : undefined,
+        });
+        break;
+      }
+    }
+  }
+  return steps;
+}
+
+const stepColor = { neutral: "var(--primary)", good: "var(--success)", warn: "var(--warning)", bad: "var(--danger)" };
+
+function DecisionSummary({ events, names }: { events: RouteEvent[]; names: Map<string, string> }) {
+  const steps = decisionSteps(events, names);
+  if (!steps.length) return null;
+  return (
+    <Panel title="调度决策" detail="从路由事件还原的选路过程">
+      <ol className="relative space-y-3 p-4">
+        {steps.map((step, index) => (
+          <li key={index} className="relative flex gap-3">
+            {index < steps.length - 1 && (
+              <span aria-hidden className="absolute left-[7px] top-4 h-[calc(100%+4px)] w-px bg-[var(--border)]" />
+            )}
+            <span
+              className="relative mt-0.5 flex size-[15px] shrink-0 items-center justify-center rounded-full border-2 bg-[var(--surface)]"
+              style={{ borderColor: stepColor[step.tone] }}
+            >
+              <span className="size-1.5 rounded-full" style={{ background: stepColor[step.tone] }} />
+            </span>
+            <div className="min-w-0 text-xs">
+              <div className="font-medium text-[var(--text)]">{step.title}</div>
+              {step.detail && <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{step.detail}</div>}
+            </div>
+          </li>
+        ))}
+      </ol>
+    </Panel>
   );
 }
 
@@ -550,6 +701,7 @@ function Replay({ id, names, reduced }: { id: string; names: Map<string, string>
           </>
         )}
       </Panel>
+      {events && events.length > 0 && <DecisionSummary events={events} names={names} />}
       {events && events.length > 0 && (
         <Panel title="事件时间线">
           <EventList events={events} activeSeq={event?.seq} names={names} select={jump} />
@@ -566,7 +718,8 @@ export function Routing({ requestId, onSessionExpired }: { requestId?: string; o
   const [searchId, setSearchId] = useState(requestId ?? "");
   const channels = useResource<Channel[]>("/channels");
   const names = useMemo(() => new Map((channels.data ?? []).map((c) => [c.id, c.name])), [channels.data]);
-  const { events, connection } = useRoutingStream(!requestId && !paused, onSessionExpired);
+  const [view, setView] = useState<"plan" | "live">("plan");
+  const { events, connection } = useRoutingStream(!requestId && view === "live" && !paused, onSessionExpired);
   const current = events[events.length - 1];
   const requests = useMemo(() => groupByRequest(events), [events]);
 
@@ -576,7 +729,17 @@ export function Routing({ requestId, onSessionExpired }: { requestId?: string; o
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {!requestId && (
+        <Tabs
+          activeKey={view}
+          onChange={(key) => setView(key as "plan" | "live")}
+          items={[
+            { key: "plan", label: "调度总览" },
+            { key: "live", label: "实时请求流" },
+          ]}
+        />
+      )}
+      <div className={cn("flex flex-wrap items-center justify-between gap-3", !requestId && view === "plan" && "hidden")}>
         <form
           className="flex items-center gap-2 flex-1 max-w-md"
           onSubmit={(e) => {
@@ -620,6 +783,8 @@ export function Routing({ requestId, onSessionExpired }: { requestId?: string; o
 
       {requestId ? (
         <Replay key={requestId} id={requestId} names={names} reduced={reduced} />
+      ) : view === "plan" ? (
+        <Scheduling />
       ) : (
         <>
           <Panel

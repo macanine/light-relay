@@ -538,7 +538,7 @@ impl Store {
                 let rows: Vec<Value> = query.build_query_scalar().fetch_all(&self.pool).await?;
                 Ok(Value::Array(rows))
             }
-            "stats" | "key_usage" => self.aggregate(kind, filters).await,
+            "stats" | "key_usage" | "logs_summary" => self.aggregate(kind, filters).await,
             "sessions" => {
                 let mut query = QueryBuilder::new(
                     "SELECT data || jsonb_build_object('session_id', key, 'expires_at', expires_at)
@@ -722,6 +722,7 @@ impl Store {
                 'failover', count(*) FILTER (WHERE data->'failover' = 'true'::jsonb),
                 'affinity', count(*) FILTER (WHERE data->'affinity' = 'true'::jsonb),
                 'prefix_hits', count(*) FILTER (WHERE (data->>'prefix_depth')::integer > 0),
+                'first_used_at', min(at),
                 'last_used_at', max(at)
             ) FROM filtered",
         );
@@ -982,9 +983,28 @@ fn filter_logs<'args>(
         ("outcome", "data->>'outcome'"),
         ("status", "data->>'status'"),
         ("session_id", "data->>'session_digest'"),
+        ("upstream_model", "data->>'upstream_model'"),
     ] {
         equal_filter(query, filters, field, column);
     }
+    // Rows written before `origin` was recorded came through the OpenAI-compatible ingress.
+    if let Some(origin) = filters.get("origin") {
+        query
+            .push(" AND coalesce(data->>'origin', 'openai') = ")
+            .push_bind(origin);
+    }
+    if filters
+        .get("failover")
+        .is_some_and(|v| v == "true" || v == "1")
+    {
+        query.push(" AND data->'failover' = 'true'::jsonb");
+    }
+    filter_number(
+        query,
+        filters,
+        "min_elapsed_ms",
+        "(data->>'elapsed_ms')::double precision >= ",
+    )?;
     if let Some(q) = filters.get("q").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let pattern = format!("%{q}%");
         query
@@ -992,7 +1012,13 @@ fn filter_logs<'args>(
             .push_bind(pattern.clone())
             .push(" OR data->>'model' ILIKE ")
             .push_bind(pattern.clone())
+            .push(" OR data->>'upstream_model' ILIKE ")
+            .push_bind(pattern.clone())
             .push(" OR data->>'upstream_request_id' ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR data->>'session_digest' ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR data->>'error' ILIKE ")
             .push_bind(pattern)
             .push(")");
     }
@@ -1047,6 +1073,60 @@ fn number(filters: &Filters, field: &str) -> Result<Option<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL DATABASE_URL with database creation privileges"]
+    async fn log_filters_and_summary_agree(pool: PgPool) -> Result<()> {
+        let store = Store { pool };
+        store
+            .append_logs(&[
+                json!({"request_id": "a", "at": 100, "outcome": "success", "elapsed_ms": 500,
+                       "usage": {"total_tokens": 10}}),
+                json!({"request_id": "b", "at": 200, "outcome": "failed", "origin": "anthropic",
+                       "failover": true, "elapsed_ms": 40000, "error": "upstream_rate_limited"}),
+                json!({"request_id": "c", "at": 300, "outcome": "success", "origin": "playground",
+                       "elapsed_ms": 31000, "upstream_model": "up-1", "usage": {"total_tokens": 5}}),
+            ])
+            .await?;
+        let ids = |filters: &[(&str, &str)]| {
+            let filters: Filters = filters
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let store = &store;
+            async move {
+                let rows = store.list("logs", &filters).await?;
+                let summary = store.list("logs_summary", &filters).await?;
+                let ids: Vec<String> = rows
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["request_id"].as_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(summary["requests"].as_u64(), Some(ids.len() as u64));
+                anyhow::Ok(ids)
+            }
+        };
+        assert_eq!(
+            ids(&[("origin", "openai")]).await?,
+            ["a"],
+            "missing origin is OpenAI"
+        );
+        assert_eq!(ids(&[("origin", "anthropic")]).await?, ["b"]);
+        assert_eq!(ids(&[("failover", "true")]).await?, ["b"]);
+        assert_eq!(ids(&[("min_elapsed_ms", "30000")]).await?, ["c", "b"]);
+        assert_eq!(
+            ids(&[("q", "rate_limited")]).await?,
+            ["b"],
+            "search reads the error"
+        );
+        assert_eq!(ids(&[("upstream_model", "up-1")]).await?, ["c"]);
+        let summary = store.list("logs_summary", &Filters::new()).await?;
+        assert_eq!(summary["first_used_at"], 100);
+        assert_eq!(summary["last_used_at"], 300);
+        assert_eq!(summary["total_tokens"].as_f64(), Some(15.0));
+        Ok(())
+    }
 
     #[sqlx::test]
     #[ignore = "requires a PostgreSQL DATABASE_URL with database creation privileges"]

@@ -9,31 +9,32 @@ export const dashboardColumns = 4;
 export type WidgetSpan = 1 | 2 | 3 | 4;
 
 export const widgetCatalog = [
-  { id: "requests", label: "请求数", span: 1 },
-  { id: "success", label: "成功率", span: 1 },
-  { id: "tokens", label: "Token 用量", span: 1 },
-  { id: "cost", label: "费用", span: 1 },
+  { id: "requests", label: "请求数", span: 2 },
+  { id: "tokens", label: "Token 用量", span: 2 },
   { id: "rpm", label: "实时 RPM / TPM", span: 1 },
   { id: "cache", label: "缓存命中率", span: 1 },
+  { id: "cost", label: "费用", span: 1 },
   { id: "latency", label: "首 Token 延迟", span: 1 },
-  { id: "channels_health", label: "渠道健康", span: 1 },
+  { id: "success", label: "成功率", span: 1, hidden: true },
+  { id: "channels_health", label: "渠道健康", span: 1, hidden: true },
   { id: "model_trend", label: "模型 Token 趋势", span: 2 },
   { id: "model_share", label: "用量占比", span: 2 },
   { id: "traffic", label: "流量与性能趋势", span: 4 },
-  { id: "heatmap", label: "Token 活动热力图", span: 4 },
-  { id: "probes", label: "模型可用性", span: 4 },
   { id: "channels", label: "渠道池监控", span: 4 },
+  { id: "probes", label: "模型可用性", span: 4 },
+  { id: "heatmap", label: "Token 活动热力图", span: 4 },
   { id: "recent", label: "最近请求", span: 4 },
-] as const satisfies readonly { id: string; label: string; span: WidgetSpan }[];
+] as const satisfies readonly { id: string; label: string; span: WidgetSpan; hidden?: boolean }[];
 
 export type WidgetId = (typeof widgetCatalog)[number]["id"];
 export type LayoutItem = { id: WidgetId; span: WidgetSpan; hidden: boolean };
 
-const storageKey = "light-relay.dashboard-layout.v1";
+// v2: card-style dashboard with a new default arrangement; older saved layouts are ignored.
+const storageKey = "light-relay.dashboard-layout.v2";
 const catalogIds = new Set<string>(widgetCatalog.map((widget) => widget.id));
 
 export function defaultLayout(): LayoutItem[] {
-  return widgetCatalog.map(({ id, span }) => ({ id, span, hidden: false }));
+  return widgetCatalog.map((widget) => ({ id: widget.id, span: widget.span, hidden: "hidden" in widget && widget.hidden }));
 }
 
 export function widgetLabel(id: WidgetId): string {

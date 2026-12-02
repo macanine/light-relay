@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { errorMessage, useApi } from "../lib/api";
 import { apiLabels, formatDate, formatMs } from "../lib/types";
 import type { Api, Channel, Health, ModelProbeSample, ModelRoute } from "../lib/types";
+import { ModelName } from "./model-mark";
 import { Badge, Button, Drawer, Empty, ErrorBox, Field, Input, Loading, NativeSelect, Panel, ProgressBar } from "./ui";
 
 type ProbeRow = {
@@ -364,7 +365,7 @@ export function ProbeOverview({ routes, channels, health, loading, onRefresh }: 
                 {(expanded ? visible : visible.slice(0, 8)).map((row) => (
                   <li key={row.name}>
                     <button type="button" onClick={() => setSelected(row.name)} className="flex min-h-12 w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-left hover:bg-[var(--surface-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--primary)]">
-                      <strong className="min-w-32 flex-1 break-all text-sm font-medium text-[var(--text)]">{row.name}</strong>
+                      <span className="min-w-32 flex-1"><ModelName model={row.name} className="text-sm font-medium text-[var(--text)]" /></span>
                       {row.name.endsWith("*") && <span className="text-xs text-[var(--text-muted)]">通配样本</span>}
                       <Badge tone={row.tone}>{row.label}</Badge>
                       <span className="w-20 text-right text-xs tabular-nums text-[var(--text-secondary)]" title="最近一次探测耗时">{formatMs(row.latest?.elapsed_ms)}</span>

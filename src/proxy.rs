@@ -758,7 +758,7 @@ pub(crate) async fn forward(app: Arc<App>, request: Request, api: Api, origin: O
             Some(&channel.id),
             json!({"depth":actual_prefix,"affinity":applied_affinity}),
         );
-        app.emit(&id,"channel_selected",Some(&channel.id),json!({"model":model,"upstream_model":upstream_model,"upstream_key_id":account.id,"attempt":attempt+1,"affinity":applied_affinity}));
+        app.emit(&id,"channel_selected",Some(&channel.id),json!({"model":model,"upstream_model":upstream_model,"upstream_key_id":account.id,"attempt":attempt+1,"affinity":applied_affinity,"reason":selection.reason,"priority":selection.priority,"degraded":selection.degraded,"effective_weight":selection.effective_weight,"tier_size":selection.tier_size,"excluded":failover.excluded.len()}));
         let start = Instant::now();
         let endpoint = match provider::endpoint(channel, api, &upstream_model, app.allow_http) {
             Ok(endpoint) => endpoint,

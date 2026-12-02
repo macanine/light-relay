@@ -1,11 +1,12 @@
 "use client";
 
-import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Minus } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { formatCompact, formatCost, formatNumber, formatShortTime, percentFormat } from "../lib/types";
 import type { BreakdownPoint } from "../lib/types";
+import { ModelName } from "./model-mark";
 import { Card, Empty, Segmented, cn } from "./ui";
 
 /** Fixed categorical slots; anything past the sixth series folds into "其他". */
@@ -74,25 +75,23 @@ export function Delta({
   points?: boolean;
 }) {
   if (current == null || previous == null || !Number.isFinite(current) || !Number.isFinite(previous)) {
-    return <span className="text-[var(--text-muted)]">无对比数据</span>;
+    return null;
   }
-  if (!points && previous === 0) {
-    return <span className="text-[var(--text-muted)]">{current > 0 ? "上期无数据" : "与上期持平"}</span>;
-  }
+  if (!points && previous === 0) return null;
   const change = points ? (current - previous) * 100 : (current - previous) / previous;
   const flat = Math.abs(points ? change : change * 100) < 0.5;
   const better = invert ? change < 0 : change > 0;
-  const Icon = flat ? Minus : change > 0 ? ArrowUpRight : ArrowDownRight;
+  const Icon = flat ? Minus : change > 0 ? ArrowUp : ArrowDown;
   const text = points
-    ? `${change > 0 ? "+" : ""}${change.toFixed(1)} 个百分点`
-    : `${change > 0 ? "+" : ""}${percentFormat.format(change)}`;
+    ? `${change > 0 ? "+" : ""}${change.toFixed(1)}pp`
+    : percentFormat.format(Math.abs(change));
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-0.5 font-medium",
+        "inline-flex items-center gap-0.5 font-mono text-xs font-medium tabular-nums",
         flat ? "text-[var(--text-muted)]" : better ? "text-[var(--success)]" : "text-[var(--danger)]",
       )}
-      title="与上一个等长时段相比"
+      title={points ? "与上一个等长时段相比（百分点）" : "与上一个等长时段相比"}
     >
       <Icon className="h-3 w-3" aria-hidden="true" />
       {flat ? "持平" : text}
@@ -101,33 +100,126 @@ export function Delta({
   );
 }
 
-export function KpiTile({
-  label,
-  icon,
-  value,
-  delta,
-  footer,
+export type SparkPoint = { label: string; value: number | null };
+
+/** Borderless area sparkline that fills the bottom of a stat card. */
+export function Sparkline({
+  data,
+  color,
+  format,
   className,
 }: {
-  label: string;
-  icon: ReactNode;
-  value: ReactNode;
-  delta?: ReactNode;
-  footer?: ReactNode;
+  data: SparkPoint[];
+  color: string;
+  format: (value: number) => string;
   className?: string;
 }) {
+  const gradient = `spark-${useId().replace(/:/g, "")}`;
+  if (data.length < 2) {
+    return <div className={cn("flex items-end", className)}><div className="h-px w-full bg-[var(--border)]" /></div>;
+  }
   return (
-    <Card className={cn("flex h-full flex-col p-4", className)}>
-      <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">
-        <span>{label}</span>
-        {icon}
-      </div>
-      <div className="mt-2 text-2xl font-bold tracking-tight tabular-nums text-[var(--text)]">{value}</div>
-      {delta && <div className="mt-1 text-[11px] tabular-nums">{delta}</div>}
-      {footer && (
-        <div className="mt-auto flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-2 text-[11px] text-[var(--text-muted)] tabular-nums">
-          {footer}
+    <div className={className}>
+      <ResponsiveContainer width="100%" height="100%">
+        <AreaChart data={data} margin={{ top: 4, right: 0, left: 0, bottom: 0 }}>
+          <defs>
+            <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={color} stopOpacity={0.28} />
+              <stop offset="100%" stopColor={color} stopOpacity={0} />
+            </linearGradient>
+          </defs>
+          <YAxis hide domain={[0, "auto"]} />
+          <XAxis dataKey="label" hide />
+          <Tooltip
+            cursor={{ stroke: "var(--border-strong)", strokeDasharray: "3 3" }}
+            contentStyle={tooltipStyle}
+            labelStyle={{ color: "var(--text-muted)", marginBottom: 2 }}
+            formatter={(value) => [format(Number(value)), null]}
+            separator=""
+          />
+          <Area
+            type="monotone"
+            dataKey="value"
+            stroke={color}
+            strokeWidth={1.75}
+            fill={`url(#${gradient})`}
+            connectNulls
+            isAnimationActive={false}
+            activeDot={{ r: 3, strokeWidth: 0, fill: color }}
+          />
+        </AreaChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+export type StatItem = { label: string; value: ReactNode; tone?: "good" | "bad" | "warn"; title?: string };
+
+/**
+ * Headline metric card: label (+ optional link), big monospace value with its period-over-period
+ * change, a row of secondary figures, and a trend sparkline along the bottom edge.
+ */
+export function StatCard({
+  label,
+  value,
+  delta,
+  action,
+  stats,
+  spark,
+  size = "compact",
+  className,
+}: {
+  label: ReactNode;
+  value: ReactNode;
+  delta?: ReactNode;
+  action?: ReactNode;
+  stats?: StatItem[];
+  spark?: { data: SparkPoint[]; color: string; format: (value: number) => string };
+  size?: "hero" | "compact";
+  className?: string;
+}) {
+  const hero = size === "hero";
+  return (
+    <Card className={cn("flex h-full flex-col overflow-hidden", hero ? "min-h-[248px]" : "min-h-[200px]", className)}>
+      <div className={cn("px-5", hero ? "pt-5" : "pt-4")}>
+        <div className="flex items-center justify-between gap-2 text-[13px] text-[var(--text-muted)]">
+          <span className="truncate">{label}</span>
+          {action}
         </div>
+        <div className={cn("flex flex-wrap items-baseline gap-x-2.5 gap-y-1", hero ? "mt-3" : "mt-2.5")}>
+          <span
+            className={cn(
+              "font-mono font-medium tracking-tight tabular-nums text-[var(--text)]",
+              hero ? "text-[34px] leading-none" : "text-[26px] leading-none",
+            )}
+          >
+            {value}
+          </span>
+          {delta}
+        </div>
+        {stats && stats.length > 0 && (
+          <div className={cn("flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]", hero ? "mt-4" : "mt-3")}>
+            {stats.map((item, index) => (
+              <span key={index} className="inline-flex items-center gap-1.5 whitespace-nowrap" title={item.title}>
+                {item.tone === "good" && index === 0 && <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--success)]" />}
+                {item.label}
+                <span
+                  className={cn(
+                    "font-mono tabular-nums",
+                    item.tone === "bad" ? "text-[var(--danger)]" : item.tone === "warn" ? "text-[var(--warning)]" : "text-[var(--text)]",
+                  )}
+                >
+                  {item.value}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+      {spark ? (
+        <Sparkline data={spark.data} color={spark.color} format={spark.format} className={cn("mt-auto w-full px-3 pb-3", hero ? "h-28 pt-4" : "h-20 pt-3")} />
+      ) : (
+        <div className="pb-5" />
       )}
     </Card>
   );
@@ -181,12 +273,12 @@ export function ModelTrend({
   );
   if (!series.length) return <Empty title="当前时段没有模型用量" />;
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       <SeriesLegend series={series} focus={focus} onFocus={setFocus} format={formatCompact} />
-      <div className="h-56 w-full">
+      <div className="h-60 w-full">
         <ResponsiveContainer width="100%" height="100%">
-          <AreaChart data={data} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+          <BarChart data={data} margin={{ top: 4, right: 4, left: 0, bottom: 0 }} barCategoryGap="28%">
+            <CartesianGrid stroke="var(--border)" vertical={false} />
             <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--text-muted)" }} axisLine={false} tickLine={false} minTickGap={24} />
             <YAxis
               tick={{ fontSize: 11, fill: "var(--text-muted)" }}
@@ -195,23 +287,21 @@ export function ModelTrend({
               width={44}
               tickFormatter={(value) => formatCompact(Number(value))}
             />
-            <Tooltip formatter={(value) => formatNumber(Number(value))} contentStyle={tooltipStyle} />
-            {series.map((entry) => (
-              <Area
+            <Tooltip cursor={{ fill: "var(--surface-hover)" }} formatter={(value) => formatNumber(Number(value))} contentStyle={tooltipStyle} />
+            {series.map((entry, index) => (
+              <Bar
                 key={entry.name}
-                type="monotone"
                 dataKey={entry.name}
                 name={entry.name}
                 stackId="tokens"
-                stroke={entry.color}
-                strokeWidth={2}
                 fill={entry.color}
-                fillOpacity={!focus ? 0.22 : focus === entry.name ? 0.5 : 0.04}
-                strokeOpacity={!focus || focus === entry.name ? 1 : 0.2}
+                fillOpacity={!focus || focus === entry.name ? 1 : 0.15}
+                maxBarSize={36}
+                radius={index === series.length - 1 ? [3, 3, 0, 0] : 0}
                 isAnimationActive={false}
               />
             ))}
-          </AreaChart>
+          </BarChart>
         </ResponsiveContainer>
       </div>
     </div>
@@ -230,7 +320,7 @@ function SeriesLegend({
   format: (value: number) => string;
 }) {
   return (
-    <ul aria-label="图例（点击高亮单个系列）" className="flex flex-wrap gap-1.5">
+    <ul aria-label="图例（点击高亮单个系列）" className="flex flex-wrap gap-2">
       {series.map((entry) => (
         <li key={entry.name}>
           <button
@@ -238,14 +328,20 @@ function SeriesLegend({
             aria-pressed={focus === entry.name}
             onClick={() => onFocus(focus === entry.name ? undefined : entry.name)}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] transition-opacity",
-              focus === entry.name ? "border-[var(--border-strong)] bg-[var(--surface-muted)]" : "border-transparent hover:bg-[var(--surface-hover)]",
+              "inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition",
+              focus === entry.name
+                ? "border-[var(--border-strong)] bg-[var(--surface-muted)]"
+                : "border-[var(--border)] hover:bg-[var(--surface-hover)]",
               focus && focus !== entry.name && "opacity-50",
             )}
           >
-            <span aria-hidden="true" className="size-2 rounded-full" style={{ backgroundColor: entry.color }} />
-            <span className="max-w-[160px] truncate text-[var(--text-secondary)]">{entry.name}</span>
-            <span className="tabular-nums text-[var(--text-muted)]">{format(entry.total)}</span>
+            <span aria-hidden="true" className="size-2.5 rounded-[3px]" style={{ backgroundColor: entry.color }} />
+            {entry.name === otherLabel ? (
+              <span className="text-[var(--text-secondary)]">其他模型</span>
+            ) : (
+              <ModelName model={entry.name} className="max-w-[200px] font-mono text-[var(--text-secondary)]" />
+            )}
+            <span className="font-mono tabular-nums text-[var(--text-muted)]">{format(entry.total)}</span>
           </button>
         </li>
       ))}
@@ -269,11 +365,12 @@ export function UsageShare({
   const source = [...rows[lens]].sort((left, right) => right[metric] - left[metric]);
   const head = source.slice(0, source.length > maxSeries ? maxSeries - 1 : maxSeries);
   const tail = source.slice(head.length);
-  const merged: (ShareRow & { color: string })[] = head.map((row, index) => ({ ...row, color: seriesColors[index] }));
+  const merged: (ShareRow & { color: string; other?: boolean })[] = head.map((row, index) => ({ ...row, color: seriesColors[index] }));
   if (tail.length) {
     merged.push({
       name: `${otherLabel}（${tail.length} 项）`,
       color: otherColor,
+      other: true,
       tokens: tail.reduce((sum, row) => sum + row.tokens, 0),
       requests: tail.reduce((sum, row) => sum + row.requests, 0),
       cost: tail.reduce((sum, row) => sum + row.cost, 0),
@@ -282,55 +379,84 @@ export function UsageShare({
   const total = merged.reduce((sum, row) => sum + row[metric], 0);
   const format = metric === "cost" ? formatCost : metric === "tokens" ? formatCompact : formatNumber;
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Segmented
-          aria-label="统计对象"
-          value={lens}
-          onChange={onLens}
-          options={[
-            { label: "按模型", value: "models" },
-            { label: "按密钥", value: "keys" },
-          ]}
-        />
-        <Segmented
-          aria-label="统计口径"
-          value={metric}
-          onChange={setMetric}
-          options={[
-            { label: "Token", value: "tokens" },
-            { label: "请求", value: "requests" },
-            { label: "费用", value: "cost" },
-          ]}
-        />
+    <div className="flex h-full flex-col">
+      <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[var(--border)] px-4">
+        <div role="tablist" aria-label="统计对象" className="flex gap-4">
+          {(
+            [
+              { label: "模型", value: "models" },
+              { label: "密钥", value: "keys" },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.value}
+              type="button"
+              role="tab"
+              aria-selected={lens === tab.value}
+              onClick={() => onLens(tab.value)}
+              className={cn(
+                "-mb-px border-b-2 px-0.5 py-3 text-sm transition-colors",
+                lens === tab.value
+                  ? "border-[var(--text)] font-medium text-[var(--text)]"
+                  : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]",
+              )}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <div className="py-2">
+          <Segmented
+            aria-label="统计口径"
+            value={metric}
+            onChange={setMetric}
+            options={[
+              { label: "Token", value: "tokens" },
+              { label: "请求", value: "requests" },
+              { label: "费用", value: "cost" },
+            ]}
+          />
+        </div>
       </div>
-      {total <= 0 ? (
-        <Empty title="当前时段没有可统计的用量" />
-      ) : (
-        <>
-          <div aria-hidden="true" className="flex h-3 w-full gap-[2px] overflow-hidden rounded-full">
-            {merged
-              .filter((row) => row[metric] > 0)
-              .map((row) => (
-                <span key={row.name} title={`${row.name}：${format(row[metric])}`} style={{ flexGrow: row[metric], flexBasis: 0, backgroundColor: row.color }} />
+      <div className="flex-1 p-4">
+        {total <= 0 ? (
+          <Empty title="当前时段没有可统计的用量" />
+        ) : (
+          <div className="space-y-4">
+            <div aria-hidden="true" className="flex h-2 w-full gap-[3px]">
+              {merged
+                .filter((row) => row[metric] > 0)
+                .map((row) => (
+                  <span
+                    key={row.name}
+                    title={`${row.name}：${format(row[metric])}`}
+                    className="rounded-full"
+                    style={{ flexGrow: row[metric], flexBasis: 0, minWidth: 4, backgroundColor: row.color }}
+                  />
+                ))}
+            </div>
+            <ul className="space-y-0.5 text-[13px]">
+              {merged.map((row) => (
+                <li key={row.name} className="flex items-center justify-between gap-3 rounded-md px-1 py-1.5 hover:bg-[var(--surface-hover)]">
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span aria-hidden="true" className="size-2 shrink-0 rounded-[2px]" style={{ backgroundColor: row.color }} />
+                    {lens === "models" && !row.other ? (
+                      <ModelName model={row.name} className="font-mono text-[var(--text)]" />
+                    ) : (
+                      <span className="truncate text-[var(--text)]">{row.name}</span>
+                    )}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-4 font-mono text-xs tabular-nums">
+                    {metric !== "cost" && row.cost > 0 && <span className="hidden text-[var(--text-muted)] sm:inline">{formatCost(row.cost)}</span>}
+                    <span className="text-[var(--text-secondary)]">{format(row[metric])}</span>
+                    <span className="w-11 text-right text-[var(--text-muted)]">{percentFormat.format(row[metric] / total)}</span>
+                  </span>
+                </li>
               ))}
+            </ul>
           </div>
-          <ul className="space-y-1.5 text-xs">
-            {merged.map((row) => (
-              <li key={row.name} className="flex items-center justify-between gap-3">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: row.color }} />
-                  <span className="truncate text-[var(--text)]">{row.name}</span>
-                </span>
-                <span className="shrink-0 tabular-nums text-[var(--text-secondary)]">
-                  {format(row[metric])}
-                  <span className="ml-2 inline-block w-12 text-right text-[var(--text-muted)]">{percentFormat.format(row[metric] / total)}</span>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
+        )}
+      </div>
     </div>
   );
 }

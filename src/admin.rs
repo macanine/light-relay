@@ -79,6 +79,7 @@ pub(crate) fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/sessions/{id}/migrations", get(migrations))
         .route("/resource-bindings", post(resource_binding))
         .route("/logs", get(logs))
+        .route("/logs/summary", get(logs_summary))
         .route("/logs/{id}", get(log_detail))
         .route("/stats", get(stats))
         .route("/stats/timeseries", get(stats_timeseries))
@@ -86,6 +87,7 @@ pub(crate) fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route("/settings/alert-test", post(alert_test))
         .route("/routing/events", get(routing_events))
         .route("/routing/history", get(routing_history))
+        .route("/routing/plan", get(routing_plan))
         .route("/health", get(health))
         .route("/health/probes", post(model_probe))
         .route("/audit", get(audit_log))
@@ -248,9 +250,10 @@ async fn export_logs(
     filters.remove("offset");
     let rows = app.store.list("logs_export", &filters).await.map_err(failed)?;
     // Column name and JSON pointer into the stored log record.
-    const COLUMNS: [(&str, &str); 18] = [
+    const COLUMNS: [(&str, &str); 21] = [
         ("request_id", "/request_id"),
         ("at", "/at"),
+        ("origin", "/origin"),
         ("api", "/api"),
         ("model", "/model"),
         ("upstream_model", "/upstream_model"),
@@ -262,11 +265,13 @@ async fn export_logs(
         ("input_tokens", "/usage/input_tokens"),
         ("output_tokens", "/usage/output_tokens"),
         ("cached_tokens", "/usage/cached_tokens"),
+        ("cache_write_tokens", "/usage/cache_write_tokens"),
         ("reasoning_tokens", "/usage/reasoning_tokens"),
         ("cost_usd", "/cost_usd"),
         ("ttft_ms", "/ttft_ms"),
         ("elapsed_ms", "/elapsed_ms"),
         ("retries", "/retries"),
+        ("failover", "/failover"),
     ];
     let mut csv = String::from("\u{feff}");
     csv.push_str(&COLUMNS.map(|(name, _)| name).join(","));
@@ -1760,6 +1765,39 @@ async fn logs(
     list(&app, &admin, &headers, "logs", &filters).await
 }
 
+/// Totals for the logs page's current filter, with request and token throughput averaged over the
+/// filtered window (the requested range, or the span the matching rows cover).
+async fn logs_summary(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let mut data = app
+        .store
+        .list("logs_summary", &filters)
+        .await
+        .map_err(failed)?;
+    let bound = |field: &str, fallback: &str| {
+        filters
+            .get(field)
+            .and_then(|v| v.parse::<i64>().ok())
+            .or_else(|| data[fallback].as_i64())
+    };
+    let (from, to) = (bound("from", "first_used_at"), bound("to", "last_used_at"));
+    if let (Some(from), Some(to)) = (from, to) {
+        // At least a minute, so a single request does not read as an unbounded rate.
+        let minutes = ((to - from) as f64 / 60.0).max(1.0);
+        let requests = data["requests"].as_f64().unwrap_or(0.0);
+        let tokens = data["total_tokens"].as_f64().unwrap_or(0.0);
+        data["window_secs"] = json!(to - from);
+        data["rpm"] = json!(requests / minutes);
+        data["tpm"] = json!(tokens / minutes);
+    }
+    Ok(Json(data))
+}
+
 async fn log_detail(
     State(app): State<Arc<App>>,
     Extension(admin): Extension<Arc<Admin>>,
@@ -2016,6 +2054,77 @@ async fn routing_history(
     Query(filters): Query<Filters>,
 ) -> Result {
     list(&app, &admin, &headers, "events", &filters).await
+}
+
+/// How the scheduler would route each public model right now (or only `model`, optionally only
+/// on `api`), together with the settings that shape those decisions.
+async fn routing_plan(
+    State(app): State<Arc<App>>,
+    Extension(admin): Extension<Arc<Admin>>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result {
+    authorize(&app, &admin, &headers, false).await?;
+    let snapshot = app.snapshot.load_full();
+    let api_filter = match filters.get("api").map(String::as_str) {
+        None | Some("") => None,
+        Some("chat") => Some(Api::Chat),
+        Some("responses") => Some(Api::Responses),
+        Some(_) => return Err(bad("接口协议无效")),
+    };
+    let mut targets: Vec<(String, Api)> = Vec::new();
+    if let Some(model) = filters
+        .get("model")
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+    {
+        for api in [Api::Chat, Api::Responses] {
+            if api_filter.is_none_or(|only| only == api) {
+                targets.push((model.to_owned(), api));
+            }
+        }
+    } else {
+        for route in &snapshot.routes {
+            for &api in &route.apis {
+                if api_filter.is_none_or(|only| only == api)
+                    && !targets.iter().any(|(m, a)| *m == route.model && *a == api)
+                {
+                    targets.push((route.model.clone(), api));
+                }
+            }
+        }
+        targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (a.1 as u8).cmp(&(b.1 as u8))));
+    }
+    let allow_http = app.allow_http;
+    let plans: Vec<Value> = targets
+        .iter()
+        .map(|(model, api)| {
+            app.runtime
+                .plan(&snapshot, model, *api, |channel, upstream| {
+                    provider::endpoint(channel, *api, upstream, allow_http).is_ok()
+                })
+        })
+        .filter(|plan| {
+            plan["tiers"]
+                .as_array()
+                .is_some_and(|tiers| !tiers.is_empty())
+        })
+        .collect();
+    let settings = &snapshot.settings;
+    Ok(Json(json!({
+        "version": snapshot.version,
+        "settings": {
+            "affinity": settings.affinity,
+            "prefix": settings.prefix,
+            "failover": settings.failover,
+            "failover_on_5xx": settings.failover_on_5xx,
+            "max_attempts": settings.max_attempts,
+            "breaker_failures": settings.breaker_failures,
+            "breaker_cooldown_secs": settings.breaker_cooldown_secs,
+            "quarantine_cooldown_secs": settings.quarantine_cooldown_secs,
+        },
+        "plans": plans,
+    })))
 }
 
 async fn health(

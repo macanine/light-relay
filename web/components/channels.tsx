@@ -24,12 +24,16 @@ import {
   catalogModels,
   formatDate,
   formatMs,
+  formatCompact,
+  formatCooldown,
+  formatCost,
   formatNumber,
   label,
+  percentFormat,
   providerDefaultUrls,
   providerLabels,
 } from "../lib/types";
-import type { Api, Channel, Data, Health, ModelRoute, Provider, UpstreamKey } from "../lib/types";
+import type { Api, Channel, ChannelRuntimeStatus, Data, Health, ModelRoute, Provider, UpstreamKey } from "../lib/types";
 import { ChannelProbeSummary, ProbeDrawer } from "./model-health";
 import {
   Badge,
@@ -1397,12 +1401,72 @@ type ChannelDialog =
   | { kind: "probe"; id: string }
   | { kind: "probe-all" };
 
+type ChannelUsage = {
+  channel_id: string | null;
+  requests: number;
+  success: number;
+  cost_usd: number;
+  avg_ttft_ms: number | null;
+  p95_ttft_ms: number | null;
+};
+
+/** First-token latency, coloured the way operators read it: fast, usable, slow. */
+function LatencyCell({ value, p95 }: { value?: number; p95?: number }) {
+  if (value == null) return <span className="text-[var(--text-muted)]">–</span>;
+  const color = value < 1500 ? "var(--success)" : value < 4000 ? "var(--warning)" : "var(--danger)";
+  return (
+    <>
+      <div className="font-mono" style={{ color }}>
+        {value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(2)} s`}
+      </div>
+      {p95 != null && (
+        <div className="text-[11px] text-[var(--text-muted)]">P95 {p95 < 1000 ? `${Math.round(p95)} ms` : `${(p95 / 1000).toFixed(1)} s`}</div>
+      )}
+    </>
+  );
+}
+
+/** One dot per upstream key: green usable, amber throttled, red unreachable or quarantined. */
+function KeyDots({ channel, runtime }: { channel: Channel; runtime?: ChannelRuntimeStatus }) {
+  const keys = [{ id: channel.id, name: "主密钥" }, ...(channel.upstream_keys ?? []).map((key) => ({ id: key.id, name: key.name || key.id }))];
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+      {keys.map((key) => {
+        const state = runtime?.upstream_keys?.[key.id];
+        const [color, text] = !state
+          ? ["var(--series-other)", "暂无运行数据"]
+          : state.quarantined
+            ? ["var(--danger)", `凭据被拒，隔离 ${formatCooldown(state.quarantine_ms)}`]
+            : state.unreachable_ms > 0
+              ? ["var(--danger)", `连接失败，冷却 ${formatCooldown(state.unreachable_ms)}`]
+              : state.throttle_ms > 0
+                ? ["var(--warning)", `上游限流，冷却 ${formatCooldown(state.throttle_ms)}`]
+                : state.models.some((m) => m.circuit === "open")
+                  ? ["var(--warning)", "部分模型熔断"]
+                  : ["var(--success)", "可用"];
+        return (
+          <span
+            key={key.id}
+            title={`${key.name}：${text}`}
+            className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-1 py-px text-[10px] text-[var(--text-muted)]"
+          >
+            <i className="size-1.5 rounded-full" style={{ background: color }} />
+            <span className="max-w-[72px] truncate">{key.name}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export function Channels({ create = false }: { create?: boolean }) {
   const api = useApi();
   const router = useRouter();
   const resource = useResource<Channel[]>("/channels");
   const routesResource = useResource<ModelRoute[]>("/models");
   const healthResource = useResource<Health>("/health?probes=1");
+  const [dayStart] = useState(() => Math.floor(Date.now() / 1000) - 86400);
+  const usage = useResource<{ by_channel?: ChannelUsage[] }>(`/stats?from=${dayStart}`, "channel-usage");
   const resetAction = useAction();
 
   const [dialog, setDialog] = useState<ChannelDialog | undefined>(() => (create ? { kind: "create" } : undefined));
@@ -1429,9 +1493,14 @@ export function Channels({ create = false }: { create?: boolean }) {
   }, [routesResource.data]);
 
   const term = search.trim().toLowerCase();
-  const filtered = channels.filter((ch) =>
-    [ch.name, providerLabels[ch.provider], ch.base_url].some((f) => f.toLowerCase().includes(term)),
-  );
+  // Grouped the way the scheduler groups them: highest priority first, heavier weight first.
+  const filtered = channels
+    .filter((ch) => [ch.name, providerLabels[ch.provider], ch.base_url].some((f) => f.toLowerCase().includes(term)))
+    .sort((a, b) => b.priority - a.priority || Number(b.enabled) - Number(a.enabled) || b.weight - a.weight || a.name.localeCompare(b.name));
+  const usageByChannel = new Map((usage.data?.by_channel ?? []).flatMap((row) => (row.channel_id ? [[row.channel_id, row]] : [])));
+  const tierWeight = new Map<number, number>();
+  for (const ch of enabledChannels) tierWeight.set(ch.priority, (tierWeight.get(ch.priority) ?? 0) + ch.weight);
+  const topPriority = enabledChannels.length ? Math.max(...enabledChannels.map((ch) => ch.priority)) : undefined;
   const selected = dialog && "id" in dialog ? channels.find((ch) => ch.id === dialog.id) : undefined;
   const selectedRoutes = (selected && routesByChannel.get(selected.id)) || [];
   const close = () => setDialog(undefined);
@@ -1511,6 +1580,8 @@ export function Channels({ create = false }: { create?: boolean }) {
                 <tr>
                   <th className="px-4 py-2.5 text-left font-medium">渠道</th>
                   <th className="px-4 py-2.5 text-left font-medium">健康状态</th>
+                  <th className="px-4 py-2.5 text-right font-medium" title="近 24 小时经该渠道完成的请求">近 24 小时</th>
+                  <th className="px-4 py-2.5 text-right font-medium">首包延迟</th>
                   <th className="px-4 py-2.5 text-left font-medium">并发水位</th>
                   <th className="px-4 py-2.5 text-left font-medium">调度参数</th>
                   <th className="px-4 py-2.5 text-left font-medium">路由 / 目录</th>
@@ -1518,8 +1589,22 @@ export function Channels({ create = false }: { create?: boolean }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {filtered.map((ch) => {
+                {filtered.flatMap((ch, index) => {
                   const rt = runtimeMap[ch.id];
+                  const stat = usageByChannel.get(ch.id);
+                  const successRate = stat && stat.requests ? stat.success / stat.requests : undefined;
+                  const header =
+                    !term && (index === 0 || filtered[index - 1].priority !== ch.priority) ? (
+                      <tr key={`tier-${ch.priority}`} className="bg-[var(--surface-muted)]/40">
+                        <td colSpan={8} className="px-4 py-1.5 text-[11px] text-[var(--text-muted)]">
+                          <span className="font-semibold text-[var(--text-secondary)]">优先级 {ch.priority}</span>
+                          {" · "}
+                          {ch.priority === topPriority
+                            ? "首选组：请求先在这一组内按权重分配"
+                            : "备用组：更高优先级组全部不可用时才启用"}
+                        </td>
+                      </tr>
+                    ) : null;
                   const inFlight = rt?.in_flight ?? 0;
                   const maxConc = rt?.max_concurrency ?? ch.max_concurrency;
                   const channelRoutes = routesByChannel.get(ch.id) ?? [];
@@ -1531,8 +1616,8 @@ export function Channels({ create = false }: { create?: boolean }) {
                       rt.unreachable_ms > 0 ||
                       rt.models.some((m) => m.circuit !== "closed"));
 
-                  return (
-                    <tr key={ch.id} className="hover:bg-[var(--surface-hover)]">
+                  return [header, (
+                    <tr key={ch.id} className={cn("hover:bg-[var(--surface-hover)]", !ch.enabled && "opacity-60")}>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-2">
                           <strong className="text-sm font-semibold text-[var(--text)]">{ch.name}</strong>
@@ -1553,6 +1638,26 @@ export function Channels({ create = false }: { create?: boolean }) {
                             <ChannelProbeSummary channel={ch} routes={channelRoutes} health={healthResource.data} />
                           </div>
                         </div>
+                        {(ch.upstream_keys?.length ?? 0) > 0 && <KeyDots channel={ch} runtime={rt} />}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
+                        {stat && stat.requests > 0 ? (
+                          <>
+                            <div className="font-mono text-[var(--text)]">{formatCompact(stat.requests)} 次</div>
+                            <div
+                              className="text-[11px]"
+                              style={{ color: successRate! >= 0.98 ? "var(--success)" : successRate! >= 0.9 ? "var(--warning)" : "var(--danger)" }}
+                            >
+                              成功 {percentFormat.format(successRate!)}
+                              {stat.cost_usd > 0 && <span className="text-[var(--text-muted)]"> · {formatCost(stat.cost_usd)}</span>}
+                            </div>
+                          </>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">无请求</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
+                        <LatencyCell value={stat?.avg_ttft_ms ?? undefined} p95={stat?.p95_ttft_ms ?? undefined} />
                       </td>
                       <td className="px-4 py-3 min-w-[130px]">
                         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums mb-1">
@@ -1566,7 +1671,12 @@ export function Channels({ create = false }: { create?: boolean }) {
                       </td>
                       <td className="px-4 py-3 text-[var(--text-secondary)] tabular-nums whitespace-nowrap">
                         <div>优先级 {ch.priority} · 权重 {ch.weight}</div>
-                        <div className="text-[11px] text-[var(--text-muted)]">超时 {ch.timeout_ms / 1000}s</div>
+                        <div className="text-[11px] text-[var(--text-muted)]" title="按渠道默认权重计算；模型路由上单独设置的权重以「调度与路由」页为准">
+                          {ch.enabled && tierWeight.get(ch.priority)
+                            ? `同组占 ${percentFormat.format(ch.weight / tierWeight.get(ch.priority)!)}`
+                            : "不参与分配"}
+                          {" · "}超时 {ch.timeout_ms / 1000}s
+                        </div>
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
@@ -1665,7 +1775,7 @@ export function Channels({ create = false }: { create?: boolean }) {
                         </div>
                       </td>
                     </tr>
-                  );
+                  )];
                 })}
               </tbody>
             </table>

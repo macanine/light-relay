@@ -2,7 +2,7 @@ export const sections = [
   { slug: "dashboard", label: "数据看板" },
   { slug: "channels", label: "渠道管理" },
   { slug: "models", label: "模型与路由" },
-  { slug: "routing", label: "实时路由" },
+  { slug: "routing", label: "调度与路由" },
   { slug: "sessions", label: "会话亲和" },
   { slug: "logs", label: "请求日志" },
   { slug: "keys", label: "API 密钥" },
@@ -191,6 +191,98 @@ export interface RequestLog {
   retries?: number;
   failover?: boolean;
   error?: unknown;
+}
+
+/** `/logs/summary`: totals for the logs page's filter, plus throughput over the filtered window. */
+export interface LogSummary {
+  requests: number;
+  success: number;
+  failed: number;
+  incomplete: number;
+  cancelled: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  cached_tokens: number | null;
+  cost_usd: number;
+  unpriced: number;
+  avg_ttft_ms: number | null;
+  p95_elapsed_ms: number | null;
+  rpm?: number;
+  tpm?: number;
+  window_secs?: number;
+}
+
+export type PlanKeyStatus =
+  | "ready"
+  | "half_open"
+  | "probing"
+  | "breaker_open"
+  | "throttled"
+  | "unreachable"
+  | "quarantined"
+  | "pending";
+
+export interface PlanKey {
+  id: string;
+  name: string;
+  status: PlanKeyStatus;
+  remaining_ms: number;
+  health_factor: number;
+  success_ewma: number;
+  latency_ms: number;
+  failures: number;
+  next?: boolean;
+}
+
+export interface PlanCandidate {
+  route_id: string;
+  channel_id: string;
+  channel_name?: string;
+  provider?: Provider;
+  upstream_model: string;
+  priority: number;
+  priority_source: "route" | "channel";
+  base_weight: number;
+  weight_source: "route" | "channel";
+  in_flight?: number;
+  limit?: number;
+  max_concurrency?: number;
+  keys: PlanKey[];
+  status: "ready" | "standby" | "excluded";
+  reason?: string;
+  health_factor?: number;
+  load_factor?: number;
+  effective_weight?: number;
+  share?: number;
+  next?: boolean;
+}
+
+export interface RoutingPlan {
+  model: string;
+  pattern: string;
+  api: Api;
+  active_priority: number | null;
+  highest_priority: number | null;
+  failover_blocked: boolean;
+  tiers: { priority: number; active: boolean; candidates: PlanCandidate[] }[];
+}
+
+/** `/routing/plan`: how the scheduler would route each public model right now. */
+export interface RoutingPlans {
+  version: number;
+  settings: Pick<
+    Settings,
+    | "affinity"
+    | "prefix"
+    | "failover"
+    | "failover_on_5xx"
+    | "max_attempts"
+    | "breaker_failures"
+    | "breaker_cooldown_secs"
+    | "quarantine_cooldown_secs"
+  >;
+  plans: RoutingPlan[];
 }
 
 export interface ModelHealthStatus {
